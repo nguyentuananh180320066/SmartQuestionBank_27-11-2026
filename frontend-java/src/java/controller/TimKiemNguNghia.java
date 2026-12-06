@@ -1,13 +1,13 @@
 package controller;
 
-import java.io.IOException;
-import java.util.HashMap;
-import java.util.Map;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.annotation.WebServlet;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 import service.ApiClient;
 import service.TienIch;
 
@@ -42,9 +42,19 @@ public class TimKiemNguNghia extends HttpServlet {
             try {
                 Map<String, Object> yeuCau = new HashMap<String, Object>();
                 yeuCau.put("cau_truy_van", form.get("cau_truy_van"));
+                yeuCau.put("ma_khoa", TienIch.rongThanhNull(form.get("ma_khoa")));
                 yeuCau.put("ma_mon_hoc", TienIch.rongThanhNull(form.get("ma_mon_hoc")));
+
+                // Mã chương là số nguyên
+                String maChuong = TienIch.rongThanhNull(form.get("ma_chuong"));
+                if (maChuong != null) {
+                    yeuCau.put("ma_chuong", Integer.parseInt(maChuong));
+                }
+
                 yeuCau.put("bloom", TienIch.rongThanhNull(form.get("bloom")));
                 yeuCau.put("clo", TienIch.rongThanhNull(form.get("clo")));
+                yeuCau.put("loai_cau_hoi", TienIch.rongThanhNull(form.get("loai_cau_hoi")));
+                yeuCau.put("tu_khoa", TienIch.tachDanhSach(form.get("tu_khoa")));
                 yeuCau.put("so_ket_qua", 5);
 
                 Map<String, Object> ketQua = ApiClient.guiDuLieu("/tim-kiem-ngu-nghia", yeuCau);

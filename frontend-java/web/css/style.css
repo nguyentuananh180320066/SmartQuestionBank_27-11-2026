@@ -21,3 +21,39 @@ tr.canh-bao { background: #fff1f0; }
 .cau-hoi { margin-top: 16px; padding-bottom: 8px; border-bottom: 1px dashed #ccc; }
 .nho { color: #666; font-size: 13px; }
 ul.phuong-an { list-style: none; padding-left: 16px; }
+
+/* ---------- Đợt B: mức độ trùng và bộ lọc ---------- */
+.muc { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 13px; font-weight: bold; white-space: nowrap; }
+.muc-0 { background: #e6f6e6; color: #2e7d32; }
+.muc-1 { background: #fff8d6; color: #8a6d00; }
+.muc-2 { background: #ffe8cc; color: #b45309; }
+.muc-3 { background: #ffd9d9; color: #b3261e; }
+.khung-y { border: 1px solid #ccc; border-radius: 6px; padding: 8px 12px; margin-top: 12px; background: #fafafa; }
+.khung-y h4 { margin: 4px 0; }
+select[multiple] { height: 80px; }
+.tong-muc { font-size: 16px; margin-top: 16px; }
+ul.cac-y { margin: 4px 0 0 0; padding-left: 20px; font-size: 13px; color: #444; }
+
+/* ---------- Đợt C: đề thi để in ---------- */
+.de-thi { font-family: "Times New Roman", serif; font-size: 16px; line-height: 1.5; margin-top: 24px;
+          border: 1px solid #ccc; padding: 24px 32px; background: #fff; }
+.de-thi .dau-de { display: flex; justify-content: space-between; align-items: flex-start; }
+.de-thi .dau-de .trai { text-align: center; width: 36%; }
+.de-thi .dau-de .giua { text-align: center; width: 62%; }
+.de-thi .tieu-de-de { font-weight: bold; font-size: 18px; text-transform: uppercase; }
+.de-thi .hang-ten { display: flex; justify-content: space-between; margin-top: 12px; }
+.de-thi .luu-y { text-align: center; font-style: italic; font-size: 14px; margin-top: 12px;
+                 border-top: 1px solid #000; padding-top: 6px; }
+.de-thi .ten-phan { font-weight: bold; text-transform: uppercase; margin-top: 18px; }
+.de-thi .cau { margin-top: 10px; }
+.de-thi ul.pa { list-style: none; padding-left: 24px; margin: 4px 0; }
+.de-thi ul.cac-y-de { list-style: none; padding-left: 24px; margin: 4px 0; }
+.de-thi .het { text-align: center; font-weight: bold; margin-top: 20px; }
+.de-thi .cuoi-de { display: flex; justify-content: space-between; margin-top: 20px; font-weight: bold; }
+.dap-an-khung { margin-top: 24px; }
+@media print {
+    nav, .khong-in, button { display: none !important; }
+    body { background: #fff; }
+    main { box-shadow: none; max-width: 100%; margin: 0; padding: 0; }
+    .de-thi { border: 0; padding: 0; margin: 0; }
+}

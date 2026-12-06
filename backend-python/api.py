@@ -1,22 +1,19 @@
 # ============================================================
-# api.py  -  KHUNG tầng AI (FastAPI) cho Java web gọi
+# api.py  -  Tầng xử lý AI (FastAPI) cho Java web gọi   (ĐỢT B)
 #
-#   GET  /suc-khoe        : kiểm tra API còn sống không
-#   POST /kiem-tra-trung  : STS - kiểm tra câu mới có giống câu trong kho không
-#   POST /tim-kiem-ngu-nghia : STR - tìm câu hỏi theo NGHĨA (không phải theo từ khóa)
-#   POST /them-cau-hoi    : lưu câu hỏi mới kèm vector vào kho
-#   GET  /danh-muc        : danh sách môn học, mức Bloom, CLO (cho các ô chọn)
-#   POST /sinh-de         : sinh đề thi theo ma trận Bloom, không có hai câu quá giống nhau
-#                           (hai hàm tính toán nằm ngay trong file này)
+#   GET  /suc-khoe             : kiểm tra API còn sống không
+#   GET  /danh-muc             : khoa, môn, chương, CLO, Bloom (cho các ô chọn)
+#   POST /kiem-tra-trung       : STS - kiểm tra câu mới có trùng câu trong kho không
+#   POST /tim-kiem-ngu-nghia   : STR - tìm câu hỏi theo NGHĨA, có bộ lọc
+#   POST /them-cau-hoi         : lưu câu hỏi mới (câu đơn hoặc câu nhiều ý) kèm vector
+#   POST /sinh-de              : sinh đề thi (1 hoặc 2 phần), tránh trùng đề trước, lưu đề
 #
-# Chạy:  python -m uvicorn api:app --port 8000
+# Chạy (trong thư mục backend-python):
+#   python -m uvicorn api:app --port 8000
 # Thử trên trình duyệt:  http://localhost:8000/docs
-#
-# Bản này CHƯA so sánh đáp án (sẽ nâng cấp sau).
 # ============================================================
 
-import random
-from typing import Optional, Dict
+from typing import Optional, List, Dict
 
 import numpy as np
 import psycopg2
@@ -26,12 +23,17 @@ from pydantic import BaseModel
 from FlagEmbedding import BGEM3FlagModel
 
 from preprocess import clean_text
+from sinh_de_utils import (CAC_BLOOM, chia_so_cau, tao_don_vi, chon_don_vi, chia_diem,
+                           qua_giong_nhom, do_giong_cao_nhat)
+from trung_utils import (CAC_MUC_DO, NGUONG_DAP_AN, xac_dinh_muc_do,
+                         lay_noi_dung_dap_an, la_dap_an_ngan, so_sanh_dap_an_ngan)
 
-# ---------- Thông số có thể chỉnh ----------
-NGUONG_CAU_HOI = 0.70   # từ mức này trở lên thì cảnh báo "giống nhau"
+# ---------- Danh mục cố định ----------
+MA_BLOOM = {"Nhận biết": 1, "Thông hiểu": 2, "Vận dụng": 3, "Vận dụng cao": 4}
+CAC_LOAI_CAU_HOI = ["Trắc nghiệm", "Tự luận"]
 
-# Các mức Bloom theo thứ tự từ thấp đến cao
-DANH_SACH_BLOOM = ["Nhận biết", "Thông hiểu", "Vận dụng", "Vận dụng cao"]
+# Độ dài tối đa khi sinh vector (giống load_db.py)
+DO_DAI_TOI_DA = 512
 
 # ---------- Khởi động: nạp mô hình MỘT LẦN duy nhất ----------
 print("Đang nạp mô hình BGE-M3...")
@@ -55,156 +57,193 @@ def mo_ket_noi():
 
 def tao_vector(van_ban_da_sach):
     """Đổi một đoạn văn bản (đã làm sạch) thành vector 1024 số."""
-    ket_qua = model.encode([van_ban_da_sach], max_length=256)
+    ket_qua = model.encode([van_ban_da_sach], max_length=DO_DAI_TOI_DA)
     return ket_qua["dense_vecs"][0]
 
-def doi_vector_ra_numpy(v):
-    """Đổi vector đọc từ PostgreSQL (kiểu Vector của pgvector) thành mảng numpy."""
-    if hasattr(v, "to_numpy"):
-        v = v.to_numpy()
-    elif hasattr(v, "to_list"):
-        v = v.to_list()
-    return np.asarray(v, dtype=np.float32)
+
+def gon(van_ban):
+    """Bỏ khoảng trắng thừa. Trả về None nếu chuỗi trống."""
+    if van_ban is None:
+        return None
+    ket_qua = " ".join(str(van_ban).split())
+    if ket_qua == "":
+        return None
+    return ket_qua
 
 
-# ============================================================
-# CÁC HÀM TÍNH TOÁN CHO SINH ĐỀ (không dùng AI hay cơ sở dữ liệu)
-# ============================================================
-def chia_so_cau(tong_so_cau, ty_le_bloom):
-    """Chia tổng số câu theo tỷ lệ các mức Bloom.
+def so_sanh_dap_an(dap_an_moi, dap_an_kho):
+    """Điểm giống nhau của hai đáp án (0 đến 1); None nếu một trong hai bị trống."""
+    if dap_an_moi == "" or dap_an_kho == "":
+        return None
 
-    Ví dụ: tong_so_cau = 6, ty_le_bloom = {"Nhận biết": 40, "Thông hiểu": 40, "Vận dụng": 20}
-    Kết quả: {"Nhận biết": 2, "Thông hiểu": 3, "Vận dụng": 1}  (cộng lại đúng 6 câu)
+    # Đáp án ngắn: so sánh bằng chữ
+    if la_dap_an_ngan(dap_an_moi) and la_dap_an_ngan(dap_an_kho):
+        return so_sanh_dap_an_ngan(dap_an_moi, dap_an_kho)
 
-    Tỷ lệ không cần cộng lại đúng 100, hàm tự quy về tổng.
+    # Đáp án dài: so sánh bằng vector
+    ket_qua = model.encode([clean_text(dap_an_moi), clean_text(dap_an_kho)],
+                           max_length=DO_DAI_TOI_DA)
+    cac_vector = ket_qua["dense_vecs"]
+    return float(np.dot(cac_vector[0], cac_vector[1]))
+
+
+def tim_cau_giong(con_tro, vector, cac_dieu_kien, tham_so, so_ket_qua):
+    """Tìm các câu trong kho có vector gần nhất với `vector`.
+
+    cac_dieu_kien : danh sách điều kiện SQL (ví dụ "c.MaMonHoc = %(mon)s")
+    tham_so       : dict giá trị cho các chỗ trống trong điều kiện
+    Trả về danh sách dict, mỗi dict là một câu hỏi, đã sắp xếp từ giống nhất.
     """
-    tong_ty_le = sum(ty_le_bloom.values())
-    if tong_ty_le <= 0:
-        raise ValueError("Tổng tỷ lệ các mức Bloom phải lớn hơn 0")
+    dieu_kien_sql = "WHERE c.TrangThai = TRUE"
+    for dieu_kien in cac_dieu_kien:
+        dieu_kien_sql = dieu_kien_sql + " AND " + dieu_kien
 
-    so_cau = {}          # số câu của từng mức
-    phan_du = []         # phần lẻ của từng mức, để chia nốt các câu còn thiếu
-    da_chia = 0
-
-    for ten_bloom, ty_le in ty_le_bloom.items():
-        gia_tri = tong_so_cau * ty_le / tong_ty_le     # ví dụ 2.4
-        phan_nguyen = int(gia_tri)                     # lấy phần nguyên: 2
-        so_cau[ten_bloom] = phan_nguyen
-        da_chia = da_chia + phan_nguyen
-        phan_du.append((gia_tri - phan_nguyen, ten_bloom))   # phần lẻ: 0.4
-
-    # Còn thiếu bao nhiêu câu thì cộng thêm cho các mức có phần lẻ lớn nhất
-    con_thieu = tong_so_cau - da_chia
-    phan_du.sort(reverse=True)
-    for i in range(con_thieu):
-        ten_bloom = phan_du[i][1]
-        so_cau[ten_bloom] = so_cau[ten_bloom] + 1
-
-    return so_cau
-
-
-def chon_cau_cho_de(ung_vien_theo_bloom, so_cau_theo_bloom, nguong_trung):
-    """Chọn câu hỏi cho đề thi sao cho KHÔNG có hai câu nào quá giống nhau.
-
-    ung_vien_theo_bloom : {"Nhận biết": [câu1, câu2, ...], ...}
-                          mỗi câu là dict có khoá "vec" (vector đã chuẩn hoá độ dài)
-    so_cau_theo_bloom   : {"Nhận biết": 2, ...} số câu cần cho từng mức
-    nguong_trung        : hai câu có cosine >= số này thì không cho cùng vào một đề
-
-    Trả về: (danh_sach_da_chon, danh_sach_thieu, diem_giong_nhat_trong_de)
+    cau_sql = f"""
+        SELECT c.MaCauHoi AS ma_cau_hoi, c.MaMonHoc AS ma_mon_hoc, m.TenMonHoc AS ten_mon_hoc,
+               ch.TenChuong AS ten_chuong, b.TenMucDo AS bloom, cl.TenCLO AS clo,
+               c.LoaiCauHoi AS loai_cau_hoi, c.MaCauCha AS ma_cau_cha, c.ThuTuY AS thu_tu_y,
+               c.NoiDung AS noi_dung,
+               c.PhuongAnA AS phuong_an_a, c.PhuongAnB AS phuong_an_b,
+               c.PhuongAnC AS phuong_an_c, c.PhuongAnD AS phuong_an_d,
+               c.DapAn AS dap_an, c.TuKhoa AS tu_khoa,
+               COALESCE((SELECT array_agg(ch2.TenChuong ORDER BY ch2.ThuTu)
+                         FROM ChuongLienQuan l
+                         JOIN Chuong ch2 ON ch2.MaChuong = l.MaChuong
+                         WHERE l.MaCauHoi = c.MaCauHoi), ARRAY[]::VARCHAR[]) AS chuong_lien_quan,
+               EXISTS (SELECT 1 FROM CauHoi y WHERE y.MaCauCha = c.MaCauHoi) AS la_cau_cha,
+               1 - (c.Embedding <=> %(vec)s) AS diem
+        FROM CauHoi c
+        JOIN MonHoc m ON m.MaMonHoc = c.MaMonHoc
+        JOIN Chuong ch ON ch.MaChuong = c.MaChuong
+        JOIN MucDoBloom b ON b.MaMucDo = c.MaMucDo
+        LEFT JOIN CLO cl ON cl.MaCLO = c.MaCLO
+        {dieu_kien_sql}
+        ORDER BY c.Embedding <=> %(vec)s
+        LIMIT %(gioi_han)s
     """
-    da_chon = []
-    thieu = []
+    tat_ca_tham_so = dict(tham_so)
+    tat_ca_tham_so["vec"] = vector
+    tat_ca_tham_so["gioi_han"] = so_ket_qua
 
-    for ten_bloom, so_can in so_cau_theo_bloom.items():
-        if so_can == 0:
-            continue
+    con_tro.execute(cau_sql, tat_ca_tham_so)
+    ten_cot = []
+    for cot in con_tro.description:
+        ten_cot.append(cot[0])
 
-        ung_vien = list(ung_vien_theo_bloom.get(ten_bloom, []))
-        random.shuffle(ung_vien)             # xáo trộn để mỗi lần sinh đề ra một đề khác
+    danh_sach = []
+    for dong in con_tro.fetchall():
+        mot_cau = dict(zip(ten_cot, dong))
+        mot_cau["diem"] = float(mot_cau["diem"])
+        danh_sach.append(mot_cau)
+    return danh_sach
 
-        so_chon_duoc = 0
-        so_bi_loai = 0
 
-        for cau in ung_vien:
-            if so_chon_duoc >= so_can:
-                break
+def dieu_kien_pham_vi(ma_mon_hoc, pham_vi, loai_cau_hoi):
+    """Điều kiện giới hạn phạm vi so sánh: cùng loại câu hỏi, cùng môn (hoặc cùng khoa)."""
+    cac_dieu_kien = ["c.LoaiCauHoi = %(loai)s"]
+    tham_so = {"loai": loai_cau_hoi, "mon": ma_mon_hoc}
+    if pham_vi == "khoa":
+        cac_dieu_kien.append(
+            "c.MaMonHoc IN (SELECT MaMonHoc FROM MonHoc WHERE MaKhoa = "
+            "(SELECT MaKhoa FROM MonHoc WHERE MaMonHoc = %(mon)s))")
+    else:
+        cac_dieu_kien.append("c.MaMonHoc = %(mon)s")
+    return cac_dieu_kien, tham_so
 
-            # Kiểm tra câu này có quá giống câu nào đã chọn không
-            qua_giong = False
-            for cau_da_chon in da_chon:
-                diem = float(np.dot(cau["vec"], cau_da_chon["vec"]))
-                if diem >= nguong_trung:
-                    qua_giong = True
-                    break
 
-            if qua_giong:
-                so_bi_loai = so_bi_loai + 1
-            else:
-                da_chon.append(cau)
-                so_chon_duoc = so_chon_duoc + 1
+def danh_gia_ket_qua(cac_cau_tim_duoc, dap_an_moi):
+    """Tính độ giống đáp án và mức độ trùng cho từng câu tìm được."""
+    for cau in cac_cau_tim_duoc:
+        dap_an_kho = lay_noi_dung_dap_an(cau["loai_cau_hoi"], cau["dap_an"],
+                                         cau["phuong_an_a"], cau["phuong_an_b"],
+                                         cau["phuong_an_c"], cau["phuong_an_d"])
+        diem_dap_an = so_sanh_dap_an(dap_an_moi, dap_an_kho)
+        muc = xac_dinh_muc_do(cau["diem"], diem_dap_an)
 
-        # Không đủ số câu cần thiết thì ghi lại để báo cho người dùng
-        if so_chon_duoc < so_can:
-            if len(ung_vien) == 0:
-                ly_do = "kho không có câu nào ở mức này"
-            else:
-                ly_do = ("kho có " + str(len(ung_vien)) + " câu, "
-                         + str(so_bi_loai) + " câu bị loại vì quá giống câu đã chọn")
-            thieu.append({
-                "bloom": ten_bloom,
-                "can": so_can,
-                "chon_duoc": so_chon_duoc,
-                "ly_do": ly_do,
-            })
+        cau["dap_an_kho"] = dap_an_kho
+        cau["diem_dap_an"] = None if diem_dap_an is None else round(diem_dap_an, 3)
+        cau["diem_cau_hoi"] = round(cau["diem"], 3)
+        cau["muc"] = muc
+        cau["muc_do"] = CAC_MUC_DO[muc]
 
-    # Điểm giống nhau cao nhất giữa hai câu bất kỳ trong đề (để báo cáo)
-    diem_giong_nhat = 0.0
-    for i in range(len(da_chon)):
-        for j in range(i + 1, len(da_chon)):
-            diem = float(np.dot(da_chon[i]["vec"], da_chon[j]["vec"]))
-            if diem > diem_giong_nhat:
-                diem_giong_nhat = diem
+        # Bỏ các trường không cần gửi về Java
+        for khoa in ("diem", "phuong_an_a", "phuong_an_b", "phuong_an_c", "phuong_an_d", "dap_an"):
+            del cau[khoa]
+    return cac_cau_tim_duoc
 
-    return da_chon, thieu, diem_giong_nhat
+
+def ghi_lich_su(noi_dung, cau_tot_nhat):
+    """Ghi một dòng nhật ký kiểm tra trùng (bỏ qua nếu có lỗi, không làm hỏng kết quả)."""
+    try:
+        ket_noi = mo_ket_noi()
+        con_tro = ket_noi.cursor()
+        con_tro.execute(
+            """INSERT INTO LichSuKiemTraTrung
+                   (NoiDungKiemTra, MaCauHoiTrung, DiemCauHoi, DiemDapAn, KetLuan)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (noi_dung, cau_tot_nhat["ma_cau_hoi"], cau_tot_nhat["diem_cau_hoi"],
+             cau_tot_nhat["diem_dap_an"], cau_tot_nhat["muc_do"]))
+        ket_noi.commit()
+        con_tro.close()
+        ket_noi.close()
+    except Exception as loi:
+        print("Không ghi được nhật ký kiểm tra trùng:", loi)
 
 
 # ============================================================
 # KHUÔN DỮ LIỆU GỬI LÊN (Java gửi JSON theo đúng các tên này)
 # ============================================================
-class YeuCauKiemTraTrung(BaseModel):
-    noi_dung: str                      # câu hỏi mới
-    ma_mon_hoc: Optional[str] = None   # nếu có thì chỉ so với câu cùng môn
-    so_ket_qua: int = 5
-
-
-class YeuCauTimKiemNguNghia(BaseModel):
-    cau_truy_van: str                  # điều người dùng muốn tìm
-    ma_mon_hoc: Optional[str] = None
-    bloom: Optional[str] = None
-    clo: Optional[str] = None
-    so_ket_qua: int = 5
-
-
-class YeuCauThemCauHoi(BaseModel):
-    ma_mon_hoc: str
+class YMoi(BaseModel):
+    """Một ý con của câu tự luận nhiều ý."""
+    noi_dung: str
     ten_chuong: Optional[str] = None
+    chuong_lien_quan: List[str] = []
     bloom: Optional[str] = None
     clo: Optional[str] = None
+    dap_an: Optional[str] = None
+
+
+class YeuCauKiemTraTrung(BaseModel):
+    ma_mon_hoc: str
     loai_cau_hoi: str                  # "Trắc nghiệm" hoặc "Tự luận"
     noi_dung: str
     phuong_an_a: Optional[str] = None
     phuong_an_b: Optional[str] = None
     phuong_an_c: Optional[str] = None
     phuong_an_d: Optional[str] = None
-    dap_an: Optional[str] = None
+    dap_an: Optional[str] = None       # trắc nghiệm: A/B/C/D; tự luận: nội dung
+    cac_y: List[YMoi] = []             # các ý con (nếu là câu nhiều ý)
+    pham_vi: str = "mon"               # "mon" = cùng môn, "khoa" = cùng khoa
+    so_ket_qua: int = 5
 
 
-class YeuCauSinhDe(BaseModel):
+class YeuCauTimKiemNguNghia(BaseModel):
+    cau_truy_van: str
+    ma_khoa: Optional[str] = None
+    ma_mon_hoc: Optional[str] = None
+    ma_chuong: Optional[int] = None    # lọc theo chương chính hoặc chương liên quan
+    bloom: Optional[str] = None
+    clo: Optional[str] = None
+    loai_cau_hoi: Optional[str] = None
+    tu_khoa: List[str] = []            # có ít nhất một từ khóa trong danh sách
+    so_ket_qua: int = 5
+
+
+class YeuCauThemCauHoi(BaseModel):
     ma_mon_hoc: str
-    tong_so_cau: int
-    ty_le_bloom: Dict[str, float]      # ví dụ {"Nhận biết": 40, "Thông hiểu": 30, ...}
-    nguong_trung: float = 0.70         # hai câu có cosine từ mức này không cùng vào một đề
+    loai_cau_hoi: str
+    ten_chuong: Optional[str] = None   # chương chính (câu nhiều ý có thể để trống)
+    chuong_lien_quan: List[str] = []
+    bloom: Optional[str] = None
+    clo: Optional[str] = None
+    noi_dung: str
+    phuong_an_a: Optional[str] = None
+    phuong_an_b: Optional[str] = None
+    phuong_an_c: Optional[str] = None
+    phuong_an_d: Optional[str] = None
+    dap_an: Optional[str] = None
+    tu_khoa: List[str] = []
+    cac_y: List[YMoi] = []
 
 
 # ============================================================
@@ -216,251 +255,660 @@ def suc_khoe():
 
 
 # ============================================================
-# ENDPOINT 2: STS - kiểm tra giống nhau khi thêm câu hỏi mới
-# ============================================================
-@app.post("/kiem-tra-trung")
-def kiem_tra_trung(yeu_cau: YeuCauKiemTraTrung):
-    vector_cau_moi = tao_vector(clean_text(yeu_cau.noi_dung))
-
-    # Nếu có chọn môn thì thêm điều kiện WHERE
-    cau_where = ""
-    tham_so_where = []
-    if yeu_cau.ma_mon_hoc:
-        cau_where = "WHERE MaMonHoc = %s"
-        tham_so_where = [yeu_cau.ma_mon_hoc]
-
-    cau_sql = f"""
-        SELECT MaCauHoi, MaMonHoc, Bloom, CLO, NoiDung,
-               1 - (Embedding <=> %s) AS diem
-        FROM CauHoi
-        {cau_where}
-        ORDER BY Embedding <=> %s
-        LIMIT %s
-    """
-    # Thứ tự các giá trị phải khớp thứ tự các %s trong câu SQL
-    tham_so = [vector_cau_moi] + tham_so_where + [vector_cau_moi, yeu_cau.so_ket_qua]
-
-    ket_noi = mo_ket_noi()
-    con_tro = ket_noi.cursor()
-    con_tro.execute(cau_sql, tham_so)
-    cac_dong = con_tro.fetchall()
-    con_tro.close()
-    ket_noi.close()
-
-    danh_sach = []
-    co_giong = False
-    for dong in cac_dong:
-        diem = float(dong[5])
-        canh_bao = diem >= NGUONG_CAU_HOI
-        if canh_bao:
-            co_giong = True
-        danh_sach.append({
-            "ma_cau_hoi": dong[0],
-            "ma_mon_hoc": dong[1],
-            "bloom": dong[2],
-            "clo": dong[3],
-            "noi_dung": dong[4],
-            "diem": round(diem, 3),
-            "canh_bao": canh_bao,
-        })
-
-    return {"co_giong": co_giong, "ket_qua": danh_sach}
-
-
-# ============================================================
-# ENDPOINT 3: STR - TÌM KIẾM NGỮ NGHĨA (tìm theo nghĩa, khác tìm theo từ khóa)
-# ============================================================
-@app.post("/tim-kiem-ngu-nghia")
-def tim_kiem_ngu_nghia(yeu_cau: YeuCauTimKiemNguNghia):
-    vector_truy_van = tao_vector(clean_text(yeu_cau.cau_truy_van))
-
-    # Ghép các điều kiện lọc mà người dùng có chọn
-    cac_dieu_kien = []
-    tham_so_where = []
-    if yeu_cau.ma_mon_hoc:
-        cac_dieu_kien.append("MaMonHoc = %s")
-        tham_so_where.append(yeu_cau.ma_mon_hoc)
-    if yeu_cau.bloom:
-        cac_dieu_kien.append("Bloom = %s")
-        tham_so_where.append(yeu_cau.bloom)
-    if yeu_cau.clo:
-        cac_dieu_kien.append("CLO = %s")
-        tham_so_where.append(yeu_cau.clo)
-
-    cau_where = ""
-    if len(cac_dieu_kien) > 0:
-        cau_where = "WHERE " + " AND ".join(cac_dieu_kien)
-
-    cau_sql = f"""
-        SELECT MaCauHoi, MaMonHoc, TenChuong, Bloom, CLO, NoiDung,
-               1 - (Embedding <=> %s) AS diem
-        FROM CauHoi
-        {cau_where}
-        ORDER BY Embedding <=> %s
-        LIMIT %s
-    """
-    tham_so = [vector_truy_van] + tham_so_where + [vector_truy_van, yeu_cau.so_ket_qua]
-
-    ket_noi = mo_ket_noi()
-    con_tro = ket_noi.cursor()
-    con_tro.execute(cau_sql, tham_so)
-    cac_dong = con_tro.fetchall()
-    con_tro.close()
-    ket_noi.close()
-
-    danh_sach = []
-    for dong in cac_dong:
-        danh_sach.append({
-            "ma_cau_hoi": dong[0],
-            "ma_mon_hoc": dong[1],
-            "ten_chuong": dong[2],
-            "bloom": dong[3],
-            "clo": dong[4],
-            "noi_dung": dong[5],
-            "diem": round(float(dong[6]), 3),
-        })
-
-    return {"ket_qua": danh_sach}
-
-
-# ============================================================
-# ENDPOINT 4: lưu câu hỏi mới (kèm vector) vào kho
-# ============================================================
-@app.post("/them-cau-hoi")
-def them_cau_hoi(yeu_cau: YeuCauThemCauHoi):
-    # Văn bản đưa vào embedding: chỉ đề bài đã làm sạch (giống preprocess.py)
-    noi_dung_sach = clean_text(yeu_cau.noi_dung)
-    if noi_dung_sach == "":
-        raise HTTPException(status_code=400, detail="Nội dung câu hỏi đang trống")
-    vector_moi = tao_vector(noi_dung_sach)
-
-    ket_noi = mo_ket_noi()
-    con_tro = ket_noi.cursor()
-
-    # Môn học phải tồn tại trong bảng MonHoc (khoá ngoại)
-    con_tro.execute("SELECT 1 FROM MonHoc WHERE MaMonHoc = %s", (yeu_cau.ma_mon_hoc,))
-    if con_tro.fetchone() is None:
-        con_tro.close()
-        ket_noi.close()
-        raise HTTPException(status_code=400, detail="Mã môn học không tồn tại")
-
-    # Tạo mã mới: lấy số lớn nhất hiện có (CH0050 -> 50), cộng 1, ghép lại CH0051
-    con_tro.execute(
-        "SELECT COALESCE(MAX(CAST(SUBSTRING(MaCauHoi FROM 3) AS INTEGER)), 0) FROM CauHoi"
-    )
-    so_lon_nhat = con_tro.fetchone()[0]
-    ma_moi = "CH" + str(so_lon_nhat + 1).zfill(4)
-
-    con_tro.execute(
-        """INSERT INTO CauHoi (MaCauHoi, MaMonHoc, TenChuong, Bloom, CLO, LoaiCauHoi,
-                               NoiDung, PhuongAnA, PhuongAnB, PhuongAnC, PhuongAnD,
-                               DapAn, EmbedText, Embedding)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-        (ma_moi, yeu_cau.ma_mon_hoc, yeu_cau.ten_chuong, yeu_cau.bloom, yeu_cau.clo,
-         yeu_cau.loai_cau_hoi, yeu_cau.noi_dung,
-         yeu_cau.phuong_an_a, yeu_cau.phuong_an_b, yeu_cau.phuong_an_c,
-         yeu_cau.phuong_an_d, yeu_cau.dap_an, noi_dung_sach, vector_moi),
-    )
-    ket_noi.commit()
-    con_tro.close()
-    ket_noi.close()
-
-    return {"ma_cau_hoi": ma_moi, "thong_bao": "Đã lưu câu hỏi"}
-
-
-# ============================================================
-# ENDPOINT 5: danh mục cho các ô chọn trên giao diện
+# ENDPOINT 2: danh mục cho các ô chọn trên giao diện
 # ============================================================
 @app.get("/danh-muc")
 def danh_muc():
     ket_noi = mo_ket_noi()
     con_tro = ket_noi.cursor()
 
-    con_tro.execute("SELECT MaMonHoc, TenMonHoc FROM MonHoc ORDER BY MaMonHoc")
+    con_tro.execute("SELECT MaKhoa, TenKhoa FROM Khoa ORDER BY MaKhoa")
+    khoa = []
+    for dong in con_tro.fetchall():
+        khoa.append({"ma_khoa": dong[0], "ten_khoa": dong[1]})
+
+    con_tro.execute("SELECT MaMonHoc, TenMonHoc, MaKhoa FROM MonHoc ORDER BY MaMonHoc")
     mon_hoc = []
     for dong in con_tro.fetchall():
-        mon_hoc.append({"ma_mon_hoc": dong[0], "ten_mon_hoc": dong[1]})
+        mon_hoc.append({"ma_mon_hoc": dong[0], "ten_mon_hoc": dong[1], "ma_khoa": dong[2]})
 
-    con_tro.execute("SELECT DISTINCT CLO FROM CauHoi WHERE CLO IS NOT NULL ORDER BY CLO")
+    con_tro.execute("SELECT MaChuong, MaMonHoc, TenChuong FROM Chuong ORDER BY MaMonHoc, ThuTu")
+    chuong = []
+    for dong in con_tro.fetchall():
+        chuong.append({"ma_chuong": dong[0], "ma_mon_hoc": dong[1], "ten_chuong": dong[2]})
+
+    con_tro.execute("SELECT MaMonHoc, TenCLO FROM CLO ORDER BY MaMonHoc, TenCLO")
     clo = []
     for dong in con_tro.fetchall():
-        clo.append(dong[0])
+        clo.append({"ma_mon_hoc": dong[0], "ten_clo": dong[1]})
 
     con_tro.close()
     ket_noi.close()
-    return {"mon_hoc": mon_hoc, "bloom": DANH_SACH_BLOOM, "clo": clo}
+    return {"khoa": khoa, "mon_hoc": mon_hoc, "chuong": chuong, "clo": clo,
+            "bloom": list(MA_BLOOM.keys()), "loai_cau_hoi": CAC_LOAI_CAU_HOI}
 
 
 # ============================================================
-# ENDPOINT 6: sinh đề thi theo ma trận Bloom
+# ENDPOINT 3: STS - kiểm tra trùng khi thêm câu hỏi mới
 # ============================================================
-@app.post("/sinh-de")
-def sinh_de(yeu_cau: YeuCauSinhDe):
-    if yeu_cau.tong_so_cau <= 0:
-        raise HTTPException(status_code=400, detail="Tổng số câu phải lớn hơn 0")
+@app.post("/kiem-tra-trung")
+def kiem_tra_trung(yeu_cau: YeuCauKiemTraTrung):
+    if yeu_cau.loai_cau_hoi not in CAC_LOAI_CAU_HOI:
+        raise HTTPException(status_code=400, detail="Loại câu hỏi phải là Trắc nghiệm hoặc Tự luận")
 
-    # Bước 1: đổi tỷ lệ phần trăm thành số câu của từng mức Bloom
-    try:
-        so_cau_theo_bloom = chia_so_cau(yeu_cau.tong_so_cau, yeu_cau.ty_le_bloom)
-    except ValueError as loi:
-        raise HTTPException(status_code=400, detail=str(loi))
+    noi_dung_sach = clean_text(yeu_cau.noi_dung)
+    if noi_dung_sach == "":
+        raise HTTPException(status_code=400, detail="Nội dung câu hỏi đang trống")
 
-    # Bước 2: lấy toàn bộ câu hỏi của môn học kèm vector
+    # Gom các ý con có nội dung
+    cac_y = []
+    for y in yeu_cau.cac_y:
+        y_sach = clean_text(y.noi_dung)
+        if y_sach != "":
+            cac_y.append({"sach": y_sach, "dap_an": (y.dap_an or "").strip()})
+
+    # Đáp án của câu mới (trắc nghiệm: đổi chữ cái thành nội dung phương án)
+    dap_an_moi = lay_noi_dung_dap_an(yeu_cau.loai_cau_hoi, yeu_cau.dap_an,
+                                     yeu_cau.phuong_an_a, yeu_cau.phuong_an_b,
+                                     yeu_cau.phuong_an_c, yeu_cau.phuong_an_d)
+
+    # Phạm vi so sánh: cùng loại câu hỏi, cùng môn (hoặc cùng khoa)
+    cac_dieu_kien, tham_so = dieu_kien_pham_vi(yeu_cau.ma_mon_hoc, yeu_cau.pham_vi,
+                                               yeu_cau.loai_cau_hoi)
+
     ket_noi = mo_ket_noi()
     con_tro = ket_noi.cursor()
+    try:
+        if len(cac_y) == 0:
+            # Câu thường: so với mọi câu trong phạm vi
+            vector = tao_vector(noi_dung_sach)
+            ket_qua = tim_cau_giong(con_tro, vector, cac_dieu_kien, tham_so, yeu_cau.so_ket_qua)
+            ket_qua = danh_gia_ket_qua(ket_qua, dap_an_moi)
+            theo_y = []
+        else:
+            # Câu nhiều ý: so cả câu (nội dung gộp) với các câu gốc
+            van_ban_gop = noi_dung_sach
+            for y in cac_y:
+                van_ban_gop = van_ban_gop + " " + y["sach"]
+            vector_ca_cau = tao_vector(van_ban_gop)
+            ket_qua = tim_cau_giong(con_tro, vector_ca_cau,
+                                    cac_dieu_kien + ["c.MaCauCha IS NULL"],
+                                    tham_so, yeu_cau.so_ket_qua)
+            ket_qua = danh_gia_ket_qua(ket_qua, "")      # cả câu thì không so đáp án
+
+            # Rồi so riêng từng ý với mọi câu trong phạm vi
+            theo_y = []
+            for thu_tu, y in enumerate(cac_y, start=1):
+                vector_y = tao_vector(y["sach"])
+                ket_qua_y = tim_cau_giong(con_tro, vector_y, cac_dieu_kien, tham_so, 3)
+                ket_qua_y = danh_gia_ket_qua(ket_qua_y, y["dap_an"])
+                theo_y.append({"thu_tu_y": thu_tu, "noi_dung": y["sach"], "ket_qua": ket_qua_y})
+    finally:
+        con_tro.close()
+        ket_noi.close()
+
+    # Mức độ trùng chung = mức cao nhất trong mọi kết quả
+    # (nếu bằng mức thì lấy câu có điểm cosine cao hơn)
+    tat_ca = list(ket_qua)
+    for phan in theo_y:
+        tat_ca = tat_ca + phan["ket_qua"]
+
+    cau_tot_nhat = None
+    for cau in tat_ca:
+        if cau_tot_nhat is None:
+            cau_tot_nhat = cau
+        elif cau["muc"] > cau_tot_nhat["muc"]:
+            cau_tot_nhat = cau
+        elif cau["muc"] == cau_tot_nhat["muc"] and cau["diem_cau_hoi"] > cau_tot_nhat["diem_cau_hoi"]:
+            cau_tot_nhat = cau
+
+    muc_cao_nhat = 0
+    if cau_tot_nhat is not None:
+        muc_cao_nhat = cau_tot_nhat["muc"]
+        ghi_lich_su(noi_dung_sach, cau_tot_nhat)
+
+    return {"muc_do_tong": CAC_MUC_DO[muc_cao_nhat], "muc_tong": muc_cao_nhat,
+            "ket_qua": ket_qua, "theo_y": theo_y}
+
+
+# ============================================================
+# ENDPOINT 4: STR - TÌM KIẾM NGỮ NGHĨA (tìm theo nghĩa, có bộ lọc)
+# ============================================================
+@app.post("/tim-kiem-ngu-nghia")
+def tim_kiem_ngu_nghia(yeu_cau: YeuCauTimKiemNguNghia):
+    noi_dung_sach = clean_text(yeu_cau.cau_truy_van)
+    if noi_dung_sach == "":
+        raise HTTPException(status_code=400, detail="Nội dung cần tìm đang trống")
+    vector = tao_vector(noi_dung_sach)
+
+    # Chỉ tìm trên câu đơn và câu cha (ý con hiện kèm bên dưới câu cha)
+    cac_dieu_kien = ["c.MaCauCha IS NULL"]
+    tham_so = {}
+
+    if yeu_cau.ma_khoa:
+        cac_dieu_kien.append(
+            "c.MaMonHoc IN (SELECT MaMonHoc FROM MonHoc WHERE MaKhoa = %(khoa)s)")
+        tham_so["khoa"] = yeu_cau.ma_khoa
+    if yeu_cau.ma_mon_hoc:
+        cac_dieu_kien.append("c.MaMonHoc = %(mon)s")
+        tham_so["mon"] = yeu_cau.ma_mon_hoc
+    if yeu_cau.ma_chuong is not None:
+        # Khớp chương chính, chương liên quan, hoặc chương của một ý con
+        cac_dieu_kien.append("""(
+            c.MaChuong = %(chuong)s
+            OR EXISTS (SELECT 1 FROM ChuongLienQuan l
+                       WHERE l.MaCauHoi = c.MaCauHoi AND l.MaChuong = %(chuong)s)
+            OR EXISTS (SELECT 1 FROM CauHoi y
+                       WHERE y.MaCauCha = c.MaCauHoi
+                         AND (y.MaChuong = %(chuong)s
+                              OR EXISTS (SELECT 1 FROM ChuongLienQuan l2
+                                         WHERE l2.MaCauHoi = y.MaCauHoi
+                                           AND l2.MaChuong = %(chuong)s)))
+        )""")
+        tham_so["chuong"] = yeu_cau.ma_chuong
+    if yeu_cau.bloom:
+        cac_dieu_kien.append("b.TenMucDo = %(bloom)s")
+        tham_so["bloom"] = yeu_cau.bloom
+    if yeu_cau.clo:
+        cac_dieu_kien.append("cl.TenCLO = %(clo)s")
+        tham_so["clo"] = yeu_cau.clo
+    if yeu_cau.loai_cau_hoi:
+        cac_dieu_kien.append("c.LoaiCauHoi = %(loai)s")
+        tham_so["loai"] = yeu_cau.loai_cau_hoi
+
+    cac_tu_khoa = []
+    for tu in yeu_cau.tu_khoa:
+        tu = gon(tu)
+        if tu is not None:
+            cac_tu_khoa.append(tu.lower())
+    if len(cac_tu_khoa) > 0:
+        cac_dieu_kien.append("c.TuKhoa && %(tu_khoa)s::text[]")
+        tham_so["tu_khoa"] = cac_tu_khoa
+
+    ket_noi = mo_ket_noi()
+    con_tro = ket_noi.cursor()
+    try:
+        cac_cau = tim_cau_giong(con_tro, vector, cac_dieu_kien, tham_so, yeu_cau.so_ket_qua)
+
+        # Lấy các ý con của những câu cha tìm được
+        cac_ma_cha = []
+        for cau in cac_cau:
+            if cau["la_cau_cha"]:
+                cac_ma_cha.append(cau["ma_cau_hoi"])
+        y_theo_cha = {}
+        if len(cac_ma_cha) > 0:
+            con_tro.execute(
+                """SELECT y.MaCauCha, y.ThuTuY, y.NoiDung, ch.TenChuong, b.TenMucDo
+                   FROM CauHoi y
+                   JOIN Chuong ch ON ch.MaChuong = y.MaChuong
+                   JOIN MucDoBloom b ON b.MaMucDo = y.MaMucDo
+                   WHERE y.MaCauCha = ANY(%s)
+                   ORDER BY y.MaCauCha, y.ThuTuY""",
+                (cac_ma_cha,))
+            for dong in con_tro.fetchall():
+                if dong[0] not in y_theo_cha:
+                    y_theo_cha[dong[0]] = []
+                y_theo_cha[dong[0]].append({"thu_tu_y": dong[1], "noi_dung": dong[2],
+                                            "ten_chuong": dong[3], "bloom": dong[4]})
+    finally:
+        con_tro.close()
+        ket_noi.close()
+
+    danh_sach = []
+    for cau in cac_cau:
+        danh_sach.append({
+            "ma_cau_hoi": cau["ma_cau_hoi"],
+            "ma_mon_hoc": cau["ma_mon_hoc"],
+            "ten_mon_hoc": cau["ten_mon_hoc"],
+            "ten_chuong": cau["ten_chuong"],
+            "chuong_lien_quan": cau["chuong_lien_quan"],
+            "bloom": cau["bloom"],
+            "clo": cau["clo"],
+            "loai_cau_hoi": cau["loai_cau_hoi"],
+            "noi_dung": cau["noi_dung"],
+            "tu_khoa": cau["tu_khoa"] or [],
+            "la_cau_cha": cau["la_cau_cha"],
+            "cac_y": y_theo_cha.get(cau["ma_cau_hoi"], []),
+            "diem": round(cau["diem"], 3),
+        })
+    return {"ket_qua": danh_sach}
+
+
+# ============================================================
+# ENDPOINT 5: lưu câu hỏi mới (câu đơn hoặc câu nhiều ý) kèm vector
+# ============================================================
+def tim_ma_chuong(con_tro, ma_mon_hoc, ten_chuong):
+    con_tro.execute("SELECT MaChuong FROM Chuong WHERE MaMonHoc = %s AND TenChuong = %s",
+                    (ma_mon_hoc, ten_chuong))
+    dong = con_tro.fetchone()
+    if dong is None:
+        raise HTTPException(status_code=400,
+                            detail="Chương '" + str(ten_chuong) + "' không thuộc môn " + ma_mon_hoc)
+    return dong[0]
+
+
+def tim_ma_clo(con_tro, ma_mon_hoc, ten_clo):
+    if ten_clo is None:
+        return None
+    con_tro.execute("SELECT MaCLO FROM CLO WHERE MaMonHoc = %s AND TenCLO = %s",
+                    (ma_mon_hoc, ten_clo.upper()))
+    dong = con_tro.fetchone()
+    if dong is None:
+        raise HTTPException(status_code=400,
+                            detail="CLO '" + ten_clo + "' không thuộc môn " + ma_mon_hoc)
+    return dong[0]
+
+
+def kiem_tra_bloom(ten_bloom):
+    if ten_bloom not in MA_BLOOM:
+        raise HTTPException(status_code=400, detail="Mức Bloom '" + str(ten_bloom) + "' không hợp lệ")
+    return MA_BLOOM[ten_bloom]
+
+
+def chen_mot_cau(con_tro, thong_tin):
+    """Ghi một câu hỏi (kèm các chương liên quan) vào CSDL."""
+    tu_khoa = thong_tin["tu_khoa"]
+    if len(tu_khoa) == 0:
+        tu_khoa = None
     con_tro.execute(
-        """SELECT MaCauHoi, TenChuong, Bloom, CLO, LoaiCauHoi, NoiDung,
-                  PhuongAnA, PhuongAnB, PhuongAnC, PhuongAnD, DapAn, Embedding
-           FROM CauHoi
-           WHERE MaMonHoc = %s""",
-        (yeu_cau.ma_mon_hoc,),
-    )
-    cac_dong = con_tro.fetchall()
-    con_tro.close()
-    ket_noi.close()
+        """INSERT INTO CauHoi (MaCauHoi, MaMonHoc, MaChuong, MaMucDo, MaCLO, LoaiCauHoi,
+                               MaCauCha, ThuTuY, NoiDung,
+                               PhuongAnA, PhuongAnB, PhuongAnC, PhuongAnD, DapAn,
+                               TuKhoa, EmbedText, Embedding)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (thong_tin["ma_cau_hoi"], thong_tin["ma_mon_hoc"], thong_tin["ma_chuong"],
+         thong_tin["ma_muc_do"], thong_tin["ma_clo"], thong_tin["loai_cau_hoi"],
+         thong_tin["ma_cau_cha"], thong_tin["thu_tu_y"], thong_tin["noi_dung"],
+         thong_tin["phuong_an_a"], thong_tin["phuong_an_b"], thong_tin["phuong_an_c"],
+         thong_tin["phuong_an_d"], thong_tin["dap_an"], tu_khoa,
+         thong_tin["embed_text"], thong_tin["vector"]))
+    for ma_chuong_lq in thong_tin["cac_chuong_lien_quan"]:
+        if ma_chuong_lq == thong_tin["ma_chuong"]:
+            continue
+        con_tro.execute(
+            "INSERT INTO ChuongLienQuan (MaCauHoi, MaMonHoc, MaChuong) VALUES (%s, %s, %s) "
+            "ON CONFLICT DO NOTHING",
+            (thong_tin["ma_cau_hoi"], thong_tin["ma_mon_hoc"], ma_chuong_lq))
 
-    # Bước 3: gom câu hỏi theo từng mức Bloom
-    ung_vien_theo_bloom = {}
-    for dong in cac_dong:
-        vector_cau = doi_vector_ra_numpy(dong[11])
-        do_dai = float(np.linalg.norm(vector_cau))
+
+@app.post("/them-cau-hoi")
+def them_cau_hoi(yeu_cau: YeuCauThemCauHoi):
+    if yeu_cau.loai_cau_hoi not in CAC_LOAI_CAU_HOI:
+        raise HTTPException(status_code=400, detail="Loại câu hỏi phải là Trắc nghiệm hoặc Tự luận")
+
+    noi_dung_sach = clean_text(yeu_cau.noi_dung)
+    if noi_dung_sach == "":
+        raise HTTPException(status_code=400, detail="Nội dung câu hỏi đang trống")
+
+    # Gom các ý con có nội dung
+    cac_y = []
+    for y in yeu_cau.cac_y:
+        if clean_text(y.noi_dung) != "":
+            cac_y.append(y)
+    if len(cac_y) > 0 and yeu_cau.loai_cau_hoi != "Tự luận":
+        raise HTTPException(status_code=400, detail="Chỉ câu tự luận mới có nhiều ý")
+
+    ma_mon_hoc = yeu_cau.ma_mon_hoc.strip().upper()
+    ket_noi = mo_ket_noi()
+    con_tro = ket_noi.cursor()
+    try:
+        # Môn học phải tồn tại
+        con_tro.execute("SELECT 1 FROM MonHoc WHERE MaMonHoc = %s", (ma_mon_hoc,))
+        if con_tro.fetchone() is None:
+            raise HTTPException(status_code=400, detail="Mã môn học không tồn tại")
+
+        # Chương, Bloom, CLO của câu chính (câu nhiều ý để trống thì lấy từ các ý con)
+        ten_chuong = gon(yeu_cau.ten_chuong)
+        ten_bloom = gon(yeu_cau.bloom)
+        ten_clo = gon(yeu_cau.clo)
+        if len(cac_y) > 0:
+            if ten_chuong is None:
+                ten_chuong = gon(cac_y[0].ten_chuong)
+            if ten_bloom is None:
+                muc_cao_nhat = 0
+                for y in cac_y:
+                    ten_y = gon(y.bloom)
+                    if ten_y in MA_BLOOM and MA_BLOOM[ten_y] > muc_cao_nhat:
+                        muc_cao_nhat = MA_BLOOM[ten_y]
+                        ten_bloom = ten_y
+            if ten_clo is None:
+                for y in cac_y:
+                    if gon(y.clo) is not None:
+                        ten_clo = gon(y.clo)
+                        break
+        if ten_chuong is None:
+            raise HTTPException(status_code=400, detail="Chưa chọn chương")
+        if ten_bloom is None:
+            raise HTTPException(status_code=400, detail="Chưa chọn mức Bloom")
+
+        ma_chuong = tim_ma_chuong(con_tro, ma_mon_hoc, ten_chuong)
+        ma_muc_do = kiem_tra_bloom(ten_bloom)
+        ma_clo = tim_ma_clo(con_tro, ma_mon_hoc, ten_clo)
+        cac_chuong_lien_quan = []
+        for ten in yeu_cau.chuong_lien_quan:
+            if gon(ten) is not None:
+                cac_chuong_lien_quan.append(tim_ma_chuong(con_tro, ma_mon_hoc, gon(ten)))
+
+        # Tạo mã mới: lấy số lớn nhất hiện có (CH0050 -> 50), cộng 1
+        con_tro.execute(
+            "SELECT COALESCE(MAX(CAST(SUBSTRING(MaCauHoi FROM 3) AS INTEGER)), 0) FROM CauHoi"
+        )
+        so_lon_nhat = con_tro.fetchone()[0]
+        ma_cau = "CH" + str(so_lon_nhat + 1).zfill(4)
+
+        # Văn bản sinh vector: câu cha gộp thêm nội dung các ý con
+        embed_text = noi_dung_sach
+        for y in cac_y:
+            embed_text = embed_text + " " + clean_text(y.noi_dung)
+
+        chen_mot_cau(con_tro, {
+            "ma_cau_hoi": ma_cau, "ma_mon_hoc": ma_mon_hoc, "ma_chuong": ma_chuong,
+            "ma_muc_do": ma_muc_do, "ma_clo": ma_clo, "loai_cau_hoi": yeu_cau.loai_cau_hoi,
+            "ma_cau_cha": None, "thu_tu_y": None, "noi_dung": yeu_cau.noi_dung.strip(),
+            "phuong_an_a": gon(yeu_cau.phuong_an_a), "phuong_an_b": gon(yeu_cau.phuong_an_b),
+            "phuong_an_c": gon(yeu_cau.phuong_an_c), "phuong_an_d": gon(yeu_cau.phuong_an_d),
+            "dap_an": gon(yeu_cau.dap_an),
+            "tu_khoa": [gon(t).lower() for t in yeu_cau.tu_khoa if gon(t) is not None],
+            "embed_text": embed_text, "vector": tao_vector(embed_text),
+            "cac_chuong_lien_quan": cac_chuong_lien_quan,
+        })
+
+        # Các ý con
+        cac_ma_y = []
+        for thu_tu, y in enumerate(cac_y, start=1):
+            ma_y = "CH" + str(so_lon_nhat + 1 + thu_tu).zfill(4)
+            cac_ma_y.append(ma_y)
+
+            ten_chuong_y = gon(y.ten_chuong) or ten_chuong
+            ten_bloom_y = gon(y.bloom) or ten_bloom
+            ten_clo_y = gon(y.clo) or ten_clo
+            y_sach = clean_text(y.noi_dung)
+            cac_chuong_lq_y = []
+            for ten in y.chuong_lien_quan:
+                if gon(ten) is not None:
+                    cac_chuong_lq_y.append(tim_ma_chuong(con_tro, ma_mon_hoc, gon(ten)))
+
+            chen_mot_cau(con_tro, {
+                "ma_cau_hoi": ma_y, "ma_mon_hoc": ma_mon_hoc,
+                "ma_chuong": tim_ma_chuong(con_tro, ma_mon_hoc, ten_chuong_y),
+                "ma_muc_do": kiem_tra_bloom(ten_bloom_y),
+                "ma_clo": tim_ma_clo(con_tro, ma_mon_hoc, ten_clo_y),
+                "loai_cau_hoi": "Tự luận", "ma_cau_cha": ma_cau, "thu_tu_y": thu_tu,
+                "noi_dung": y.noi_dung.strip(),
+                "phuong_an_a": None, "phuong_an_b": None, "phuong_an_c": None, "phuong_an_d": None,
+                "dap_an": gon(y.dap_an), "tu_khoa": [],
+                "embed_text": y_sach, "vector": tao_vector(y_sach),
+                "cac_chuong_lien_quan": cac_chuong_lq_y,
+            })
+
+        ket_noi.commit()
+    except HTTPException:
+        ket_noi.rollback()
+        raise
+    except Exception as loi:
+        ket_noi.rollback()
+        raise HTTPException(status_code=500, detail="Lỗi khi lưu câu hỏi: " + str(loi))
+    finally:
+        con_tro.close()
+        ket_noi.close()
+
+    return {"ma_cau_hoi": ma_cau, "cac_ma_y": cac_ma_y, "thong_bao": "Đã lưu câu hỏi"}
+
+
+# ============================================================
+# ENDPOINT 6: SINH ĐỀ THI
+# Đề có 1 phần (toàn tự luận hoặc toàn trắc nghiệm) hoặc 2 phần (trắc nghiệm rồi tự luận).
+# Mỗi phần có số câu (số Ý), tổng điểm và tỷ lệ Bloom riêng.
+# ============================================================
+class PhanDeMoi(BaseModel):
+    loai_cau_hoi: str                   # "Trắc nghiệm" hoặc "Tự luận"
+    tong_so_cau: int                    # số câu (với tự luận nhiều ý thì đếm theo ý)
+    tong_diem: float                    # tổng điểm của phần này
+    ty_le_bloom: Dict[str, float]       # ví dụ {"Nhận biết": 40, "Thông hiểu": 40, ...}
+
+
+class YeuCauSinhDe(BaseModel):
+    ma_mon_hoc: str
+    cac_phan: List[PhanDeMoi]
+    tieu_de: str = "ĐỀ THI KẾT THÚC HỌC PHẦN"
+    he: Optional[str] = None            # ví dụ ĐH, CĐ
+    hoc_ky: Optional[int] = None
+    nam_hoc: Optional[str] = None       # ví dụ 2023-2024
+    so_de: Optional[str] = None         # để trống thì tự đánh số
+    thoi_gian_lam_bai: Optional[int] = None
+    duoc_dung_tai_lieu: bool = False
+    nguong_trung: float = 0.70          # hai câu có cosine từ mức này không cùng vào một đề
+    tranh_trung_de_truoc: bool = True   # tránh các câu của các đề đã sinh trước
+    so_de_truoc: int = 3                # số đề trước cần tránh
+    cho_phep_lap_neu_thieu: bool = True # thiếu câu thì được dùng lại câu của đề trước
+    luu_de: bool = True                 # lưu đề vào cơ sở dữ liệu
+
+
+def tai_don_vi_cua_mon(con_tro, ma_mon_hoc):
+    """Đọc mọi câu hỏi của môn và gom thành các đơn vị (câu đơn hoặc câu cha kèm ý con)."""
+    con_tro.execute(
+        """SELECT c.MaCauHoi, c.MaCauCha, c.ThuTuY, c.LoaiCauHoi, b.TenMucDo, ch.TenChuong,
+                  c.NoiDung, c.PhuongAnA, c.PhuongAnB, c.PhuongAnC, c.PhuongAnD, c.DapAn,
+                  c.Embedding
+           FROM CauHoi c
+           JOIN MucDoBloom b ON b.MaMucDo = c.MaMucDo
+           JOIN Chuong ch ON ch.MaChuong = c.MaChuong
+           WHERE c.MaMonHoc = %s AND c.TrangThai = TRUE""",
+        (ma_mon_hoc,))
+    cac_cau = []
+    for dong in con_tro.fetchall():
+        vector = np.asarray(dong[12], dtype=np.float32)
+        do_dai = float(np.linalg.norm(vector))
         if do_dai > 0:
-            vector_cau = vector_cau / do_dai         
+            vector = vector / do_dai            # chuẩn hóa để tích vô hướng = cosine
+        cac_cau.append({
+            "ma_cau_hoi": dong[0], "ma_cau_cha": dong[1], "thu_tu_y": dong[2],
+            "loai_cau_hoi": dong[3], "bloom": dong[4], "ten_chuong": dong[5],
+            "noi_dung": dong[6], "phuong_an": {"A": dong[7], "B": dong[8], "C": dong[9], "D": dong[10]},
+            "dap_an": dong[11], "vec": vector,
+        })
+    return tao_don_vi(cac_cau)
 
-        cau = {
-            "ma_cau_hoi": dong[0],
-            "ten_chuong": dong[1],
-            "bloom": dong[2],
-            "clo": dong[3],
-            "loai_cau_hoi": dong[4],
-            "noi_dung": dong[5],
-            "phuong_an": {"A": dong[6], "B": dong[7], "C": dong[8], "D": dong[9]},
-            "dap_an": dong[10],
-            "vec": vector_cau,
-        }
-        ten_bloom = dong[2]
-        if ten_bloom not in ung_vien_theo_bloom:
-            ung_vien_theo_bloom[ten_bloom] = []
-        ung_vien_theo_bloom[ten_bloom].append(cau)
 
-    # Bước 4: chọn câu, bỏ qua câu quá giống câu đã chọn
-    da_chon, thieu, diem_giong_nhat = chon_cau_cho_de(
-        ung_vien_theo_bloom, so_cau_theo_bloom, yeu_cau.nguong_trung
-    )
+def mo_ta_don_vi(dv, thu_tu, trung_de_truoc):
+    """Đổi một đơn vị thành dict để gửi về Java."""
+    cau = dv["cau"]
+    cac_y = []
+    for y in dv["cac_y"]:
+        cac_y.append({"thu_tu_y": y["thu_tu_y"], "ma_cau_hoi": y["ma_cau_hoi"],
+                      "noi_dung": y["noi_dung"], "dap_an": y["dap_an"],
+                      "bloom": y["bloom"], "ten_chuong": y["ten_chuong"],
+                      "diem": dv.get("diem_moi_y")})
+    return {"thu_tu": thu_tu, "ma_cau_hoi": cau["ma_cau_hoi"], "loai_cau_hoi": cau["loai_cau_hoi"],
+            "noi_dung": cau["noi_dung"], "phuong_an": cau["phuong_an"], "dap_an": cau["dap_an"],
+            "bloom": cau["bloom"], "ten_chuong": cau["ten_chuong"],
+            "so_y": dv["so_y"], "diem": dv.get("diem"), "cac_y": cac_y,
+            "trung_de_truoc": trung_de_truoc}
 
-    # Bước 5: sắp xếp theo thứ tự Bloom từ thấp đến cao, bỏ vector trước khi trả về
-    de_thi = []
-    for ten_bloom in DANH_SACH_BLOOM:
-        for cau in da_chon:
-            if cau["bloom"] == ten_bloom:
-                cau_tra_ve = dict(cau)
-                del cau_tra_ve["vec"]
-                de_thi.append(cau_tra_ve)
+
+@app.post("/sinh-de")
+def sinh_de(yeu_cau: YeuCauSinhDe):
+    # ----- Kiểm tra đầu vào -----
+    if len(yeu_cau.cac_phan) == 0:
+        raise HTTPException(status_code=400, detail="Đề phải có ít nhất một phần")
+    cac_loai = []
+    cac_muc_tieu = []
+    for phan in yeu_cau.cac_phan:
+        if phan.loai_cau_hoi not in CAC_LOAI_CAU_HOI:
+            raise HTTPException(status_code=400, detail="Loại câu hỏi phải là Trắc nghiệm hoặc Tự luận")
+        if phan.loai_cau_hoi in cac_loai:
+            raise HTTPException(status_code=400, detail="Mỗi loại câu hỏi chỉ có một phần")
+        if phan.tong_so_cau <= 0:
+            raise HTTPException(status_code=400, detail="Số câu mỗi phần phải lớn hơn 0")
+        for ten_bloom in phan.ty_le_bloom:
+            if ten_bloom not in MA_BLOOM:
+                raise HTTPException(status_code=400, detail="Mức Bloom không hợp lệ: " + ten_bloom)
+        try:
+            cac_muc_tieu.append(chia_so_cau(phan.tong_so_cau, phan.ty_le_bloom))
+        except ValueError as loi:
+            raise HTTPException(status_code=400, detail=str(loi))
+        cac_loai.append(phan.loai_cau_hoi)
+
+    ma_mon_hoc = yeu_cau.ma_mon_hoc.strip().upper()
+    ket_noi = mo_ket_noi()
+    con_tro = ket_noi.cursor()
+    try:
+        # ----- Thông tin môn và khoa (cho tiêu đề đề thi) -----
+        con_tro.execute(
+            "SELECT m.TenMonHoc, k.TenKhoa FROM MonHoc m JOIN Khoa k ON k.MaKhoa = m.MaKhoa "
+            "WHERE m.MaMonHoc = %s", (ma_mon_hoc,))
+        dong_mon = con_tro.fetchone()
+        if dong_mon is None:
+            raise HTTPException(status_code=400, detail="Mã môn học không tồn tại")
+        ten_mon_hoc, ten_khoa = dong_mon[0], dong_mon[1]
+
+        # ----- Câu hỏi của môn và các câu của đề trước -----
+        cac_don_vi = tai_don_vi_cua_mon(con_tro, ma_mon_hoc)
+
+        ma_de_truoc = set()
+        so_de_truoc_da_xet = 0
+        if yeu_cau.tranh_trung_de_truoc and yeu_cau.so_de_truoc > 0:
+            con_tro.execute(
+                """SELECT DISTINCT ct.MaCauHoi
+                   FROM ChiTietDeThi ct JOIN PhanDeThi p ON p.MaPhan = ct.MaPhan
+                   WHERE p.MaDeThi IN (SELECT MaDeThi FROM DeThi WHERE MaMonHoc = %s
+                                       ORDER BY MaDeThi DESC LIMIT %s)""",
+                (ma_mon_hoc, yeu_cau.so_de_truoc))
+            for dong in con_tro.fetchall():
+                ma_de_truoc.add(dong[0])
+            con_tro.execute(
+                "SELECT COUNT(*) FROM (SELECT MaDeThi FROM DeThi WHERE MaMonHoc = %s "
+                "ORDER BY MaDeThi DESC LIMIT %s) t", (ma_mon_hoc, yeu_cau.so_de_truoc))
+            so_de_truoc_da_xet = con_tro.fetchone()[0]
+        vec_truoc = []
+        for dv in cac_don_vi:
+            if dv["ma_cau_hoi"] in ma_de_truoc:
+                vec_truoc.append(dv["vec"])
+
+        # ----- Chọn câu cho từng phần -----
+        vec_da_chon = []
+        cac_phan_ket_qua = []
+        so_cau_trung_de_truoc = 0
+        for so_phan, phan in enumerate(yeu_cau.cac_phan, start=1):
+            muc_tieu = cac_muc_tieu[so_phan - 1]
+            ung_vien = []
+            for dv in cac_don_vi:
+                if dv["loai_cau_hoi"] == phan.loai_cau_hoi:
+                    ung_vien.append(dv)
+
+            # Lượt 1: tránh các câu giống câu của đề trước
+            da_chon, con_thieu = chon_don_vi(ung_vien, muc_tieu, yeu_cau.nguong_trung,
+                                             vec_da_chon, ma_de_truoc, vec_truoc)
+
+            # Lượt 2: còn thiếu thì (nếu được phép) lấp bằng câu của đề trước
+            if sum(con_thieu.values()) > 0 and len(ma_de_truoc) > 0 and yeu_cau.cho_phep_lap_neu_thieu:
+                ma_da_chon = set()
+                for dv in da_chon:
+                    ma_da_chon.add(dv["ma_cau_hoi"])
+                con_lai = [dv for dv in ung_vien if dv["ma_cau_hoi"] not in ma_da_chon]
+                vec_tam = list(vec_da_chon)
+                for dv in da_chon:
+                    vec_tam.append(dv["vec"])
+                them, con_thieu = chon_don_vi(con_lai, con_thieu, yeu_cau.nguong_trung,
+                                              vec_tam, set(), [])
+                da_chon = da_chon + them
+
+            # Sắp xếp theo mức Bloom từ thấp đến cao
+            def khoa_sap_xep(dv):
+                thap_nhat = 99
+                for ten_bloom in dv["bloom_dem"]:
+                    if CAC_BLOOM.index(ten_bloom) < thap_nhat:
+                        thap_nhat = CAC_BLOOM.index(ten_bloom)
+                return (thap_nhat, dv["ma_cau_hoi"])
+            da_chon.sort(key=khoa_sap_xep)
+
+            chia_diem(da_chon, phan.tong_diem)
+
+            cac_cau_hoi = []
+            for thu_tu, dv in enumerate(da_chon, start=1):
+                trung = dv["ma_cau_hoi"] in ma_de_truoc or qua_giong_nhom(dv["vec"], vec_truoc, yeu_cau.nguong_trung)
+                if trung:
+                    so_cau_trung_de_truoc = so_cau_trung_de_truoc + 1
+                cac_cau_hoi.append(mo_ta_don_vi(dv, thu_tu, trung))
+                vec_da_chon.append(dv["vec"])
+
+            # Báo cáo các mức Bloom còn thiếu
+            thieu = []
+            for ten_bloom, so_thieu in con_thieu.items():
+                if so_thieu > 0:
+                    co_o_muc_nay = 0
+                    for dv in ung_vien:
+                        if ten_bloom in dv["bloom_dem"]:
+                            co_o_muc_nay = co_o_muc_nay + 1
+                    if co_o_muc_nay == 0:
+                        ly_do = "kho không có câu nào ở mức này"
+                    else:
+                        ly_do = "không còn câu phù hợp (đã loại câu quá giống hoặc trùng đề trước)"
+                    thieu.append({"bloom": ten_bloom, "can": muc_tieu.get(ten_bloom, 0),
+                                  "chon_duoc": muc_tieu.get(ten_bloom, 0) - so_thieu, "ly_do": ly_do})
+
+            ten_phan = phan.loai_cau_hoi
+            if len(yeu_cau.cac_phan) > 1:
+                ten_phan = "Phần " + ("I" if so_phan == 1 else "II") + ". " + phan.loai_cau_hoi
+            so_y_thuc_te = 0
+            for dv in da_chon:
+                so_y_thuc_te = so_y_thuc_te + dv["so_y"]
+            cac_phan_ket_qua.append({"so_phan": so_phan, "ten_phan": ten_phan,
+                                     "loai_cau_hoi": phan.loai_cau_hoi, "tong_diem": phan.tong_diem,
+                                     "so_cau_yeu_cau": phan.tong_so_cau, "so_cau_thuc_te": so_y_thuc_te,
+                                     "cau_hoi": cac_cau_hoi, "thieu": thieu})
+
+        # ----- Số đề: để trống thì tự đánh số -----
+        so_de = (yeu_cau.so_de or "").strip()
+        if so_de == "":
+            con_tro.execute("SELECT COUNT(*) + 1 FROM DeThi WHERE MaMonHoc = %s", (ma_mon_hoc,))
+            so_de = str(con_tro.fetchone()[0])
+
+        tong_diem_de = 0.0
+        for phan in yeu_cau.cac_phan:
+            tong_diem_de = tong_diem_de + phan.tong_diem
+
+        # ----- Lưu đề vào cơ sở dữ liệu -----
+        ma_de_thi = None
+        if yeu_cau.luu_de:
+            con_tro.execute(
+                """INSERT INTO DeThi (MaMonHoc, TieuDe, He, HocKy, NamHoc, SoDe, ThoiGianLamBai,
+                                      DuocDungTaiLieu, TongDiem, NguongTrung)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING MaDeThi""",
+                (ma_mon_hoc, yeu_cau.tieu_de, yeu_cau.he, yeu_cau.hoc_ky, yeu_cau.nam_hoc, so_de,
+                 yeu_cau.thoi_gian_lam_bai, yeu_cau.duoc_dung_tai_lieu, tong_diem_de,
+                 yeu_cau.nguong_trung))
+            ma_de_thi = con_tro.fetchone()[0]
+            for phan_kq in cac_phan_ket_qua:
+                con_tro.execute(
+                    """INSERT INTO PhanDeThi (MaDeThi, SoPhan, TenPhan, LoaiCauHoi, TongDiem)
+                       VALUES (%s,%s,%s,%s,%s) RETURNING MaPhan""",
+                    (ma_de_thi, phan_kq["so_phan"], phan_kq["ten_phan"], phan_kq["loai_cau_hoi"],
+                     phan_kq["tong_diem"]))
+                ma_phan = con_tro.fetchone()[0]
+                for cau in phan_kq["cau_hoi"]:
+                    con_tro.execute(
+                        "INSERT INTO ChiTietDeThi (MaPhan, MaCauHoi, ThuTu, Diem) VALUES (%s,%s,%s,%s)",
+                        (ma_phan, cau["ma_cau_hoi"], cau["thu_tu"], cau["diem"]))
+            ket_noi.commit()
+    except HTTPException:
+        ket_noi.rollback()
+        raise
+    except Exception as loi:
+        ket_noi.rollback()
+        raise HTTPException(status_code=500, detail="Lỗi khi sinh đề: " + str(loi))
+    finally:
+        con_tro.close()
+        ket_noi.close()
 
     return {
-        "so_cau_theo_bloom": so_cau_theo_bloom,
-        "so_cau_thuc_te": len(de_thi),
-        "de_thi": de_thi,
-        "thieu": thieu,
-        "diem_giong_nhat_trong_de": round(diem_giong_nhat, 3),
+        "ma_de_thi": ma_de_thi,
+        "tieu_de_de": {"ten_khoa": ten_khoa, "ten_mon_hoc": ten_mon_hoc, "tieu_de": yeu_cau.tieu_de,
+                       "he": yeu_cau.he, "hoc_ky": yeu_cau.hoc_ky, "nam_hoc": yeu_cau.nam_hoc,
+                       "so_de": so_de, "thoi_gian_lam_bai": yeu_cau.thoi_gian_lam_bai,
+                       "duoc_dung_tai_lieu": yeu_cau.duoc_dung_tai_lieu, "tong_diem": tong_diem_de},
+        "cac_phan": cac_phan_ket_qua,
+        "diem_giong_nhat_trong_de": round(do_giong_cao_nhat(vec_da_chon), 3),
+        "so_cau_trung_de_truoc": so_cau_trung_de_truoc,
+        "so_de_truoc_da_xet": so_de_truoc_da_xet,
     }
