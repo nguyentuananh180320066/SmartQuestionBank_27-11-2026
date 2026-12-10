@@ -118,3 +118,39 @@ def so_sanh_dap_an_ngan(dap_an_1, dap_an_2):
         return 1.0
 
     return 0.0
+
+
+# ============================================================
+# CÔNG THỨC XẾP HẠNG CỦA TÌM KIẾM NGỮ NGHĨA (STR)
+#   Total_Score = 0.7 x SimSTS + 0.15 x MatchBloom + 0.15 x MatchCLO
+# ============================================================
+TRONG_SO_NGU_NGHIA = 0.70
+TRONG_SO_BLOOM = 0.15
+TRONG_SO_CLO = 0.15
+
+
+def tinh_diem_lien_quan(diem_ngu_nghia, khop_bloom, khop_clo):
+    """Tính Total_Score của một câu trong tìm kiếm ngữ nghĩa.
+
+    diem_ngu_nghia : cosine giữa câu truy vấn và câu trong kho (SimSTS)
+    khop_bloom     : True nếu cùng mức Bloom người dùng chọn, False nếu khác,
+                     None nếu người dùng KHÔNG chọn Bloom
+    khop_clo       : tương tự cho CLO
+
+    Nếu người dùng không chọn Bloom hoặc CLO thì bỏ thành phần đó và chia lại theo
+    tổng trọng số còn dùng, để điểm vẫn trải đều từ 0 đến 1.
+    """
+    tu_so = TRONG_SO_NGU_NGHIA * diem_ngu_nghia
+    mau_so = TRONG_SO_NGU_NGHIA
+
+    if khop_bloom is not None:
+        mau_so = mau_so + TRONG_SO_BLOOM
+        if khop_bloom:
+            tu_so = tu_so + TRONG_SO_BLOOM
+
+    if khop_clo is not None:
+        mau_so = mau_so + TRONG_SO_CLO
+        if khop_clo:
+            tu_so = tu_so + TRONG_SO_CLO
+
+    return tu_so / mau_so

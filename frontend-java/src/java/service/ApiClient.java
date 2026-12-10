@@ -44,7 +44,7 @@ public class ApiClient {
         HttpURLConnection ketNoi = (HttpURLConnection) url.openConnection();
         ketNoi.setRequestMethod(phuongThuc);
         ketNoi.setConnectTimeout(5000);       // chờ kết nối tối đa 5 giây
-        ketNoi.setReadTimeout(120000);        // chờ kết quả tối đa 120 giây (lần đầu mô hình chạy chậm)
+        ketNoi.setReadTimeout(600000);        // chờ kết quả tối đa 10 phút (nhập file Excel lớn cần sinh nhiều vector)
         ketNoi.setRequestProperty("Accept", "application/json");
 
         // Nếu có dữ liệu gửi đi (POST) thì ghi vào kết nối

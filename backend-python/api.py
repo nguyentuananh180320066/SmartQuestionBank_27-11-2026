@@ -7,12 +7,18 @@
 #   POST /tim-kiem-ngu-nghia   : STR - tìm câu hỏi theo NGHĨA, có bộ lọc
 #   POST /them-cau-hoi         : lưu câu hỏi mới (câu đơn hoặc câu nhiều ý) kèm vector
 #   POST /sinh-de              : sinh đề thi (1 hoặc 2 phần), tránh trùng đề trước, lưu đề
+#   POST /nhap-excel/kiem-tra  : đọc file Excel, kiểm tra lỗi, so trùng từng câu (chưa ghi CSDL)
+#   POST /nhap-excel/nap       : ghi các câu giảng viên đã chọn vào CSDL
 #
 # Chạy (trong thư mục backend-python):
 #   python -m uvicorn api:app --port 8000
 # Thử trên trình duyệt:  http://localhost:8000/docs
 # ============================================================
 
+import base64
+import io
+import time
+import uuid
 from typing import Optional, List, Dict
 
 import numpy as np
@@ -23,14 +29,19 @@ from pydantic import BaseModel
 from FlagEmbedding import BGEM3FlagModel
 
 from preprocess import clean_text
+from load_db import doc_va_kiem_tra
+from nhap_excel import kiem_tra_danh_muc, ghi_nhap_vao_csdl
 from sinh_de_utils import (CAC_BLOOM, chia_so_cau, tao_don_vi, chon_don_vi, chia_diem,
                            qua_giong_nhom, do_giong_cao_nhat)
-from trung_utils import (CAC_MUC_DO, NGUONG_DAP_AN, xac_dinh_muc_do,
+from trung_utils import (CAC_MUC_DO, tinh_diem_lien_quan, NGUONG_DAP_AN, xac_dinh_muc_do,
                          lay_noi_dung_dap_an, la_dap_an_ngan, so_sanh_dap_an_ngan)
 
 # ---------- Danh mục cố định ----------
 MA_BLOOM = {"Nhận biết": 1, "Thông hiểu": 2, "Vận dụng": 3, "Vận dụng cao": 4}
 CAC_LOAI_CAU_HOI = ["Trắc nghiệm", "Tự luận"]
+
+# Số câu lấy ở bước lọc thô của tìm kiếm ngữ nghĩa (rồi xếp hạng lại bằng Total_Score)
+SO_KET_QUA_THO = 50
 
 # Độ dài tối đa khi sinh vector (giống load_db.py)
 DO_DAI_TOI_DA = 512
@@ -45,6 +56,14 @@ app = FastAPI(title="API Ngân hàng câu hỏi thông minh")
 # ============================================================
 # CÁC HÀM DÙNG CHUNG
 # ============================================================
+def vector_thanh_mang(gia_tri):
+    """Đổi cột vector đọc từ PostgreSQL (đối tượng Vector hoặc mảng) thành mảng numpy float32."""
+    if hasattr(gia_tri, "to_numpy"):
+        gia_tri = gia_tri.to_numpy()
+    elif hasattr(gia_tri, "to_list"):
+        gia_tri = gia_tri.to_list()
+    return np.asarray(gia_tri, dtype=np.float32)
+
 def mo_ket_noi():
     """Mở kết nối tới PostgreSQL trong Docker (cổng 5433)."""
     ket_noi = psycopg2.connect(
@@ -138,16 +157,10 @@ def tim_cau_giong(con_tro, vector, cac_dieu_kien, tham_so, so_ket_qua):
     return danh_sach
 
 
-def dieu_kien_pham_vi(ma_mon_hoc, pham_vi, loai_cau_hoi):
-    """Điều kiện giới hạn phạm vi so sánh: cùng loại câu hỏi, cùng môn (hoặc cùng khoa)."""
-    cac_dieu_kien = ["c.LoaiCauHoi = %(loai)s"]
+def dieu_kien_pham_vi(ma_mon_hoc, loai_cau_hoi):
+    """Điều kiện giới hạn phạm vi so sánh: cùng môn và cùng loại câu hỏi."""
+    cac_dieu_kien = ["c.LoaiCauHoi = %(loai)s", "c.MaMonHoc = %(mon)s"]
     tham_so = {"loai": loai_cau_hoi, "mon": ma_mon_hoc}
-    if pham_vi == "khoa":
-        cac_dieu_kien.append(
-            "c.MaMonHoc IN (SELECT MaMonHoc FROM MonHoc WHERE MaKhoa = "
-            "(SELECT MaKhoa FROM MonHoc WHERE MaMonHoc = %(mon)s))")
-    else:
-        cac_dieu_kien.append("c.MaMonHoc = %(mon)s")
     return cac_dieu_kien, tham_so
 
 
@@ -213,7 +226,6 @@ class YeuCauKiemTraTrung(BaseModel):
     phuong_an_d: Optional[str] = None
     dap_an: Optional[str] = None       # trắc nghiệm: A/B/C/D; tự luận: nội dung
     cac_y: List[YMoi] = []             # các ý con (nếu là câu nhiều ý)
-    pham_vi: str = "mon"               # "mon" = cùng môn, "khoa" = cùng khoa
     so_ket_qua: int = 5
 
 
@@ -226,6 +238,7 @@ class YeuCauTimKiemNguNghia(BaseModel):
     clo: Optional[str] = None
     loai_cau_hoi: Optional[str] = None
     tu_khoa: List[str] = []            # có ít nhất một từ khóa trong danh sách
+    che_do_bloom_clo: str = "uu_tien"  # "uu_tien" = cộng điểm, "cung" = lọc cứng
     so_ket_qua: int = 5
 
 
@@ -312,9 +325,8 @@ def kiem_tra_trung(yeu_cau: YeuCauKiemTraTrung):
                                      yeu_cau.phuong_an_a, yeu_cau.phuong_an_b,
                                      yeu_cau.phuong_an_c, yeu_cau.phuong_an_d)
 
-    # Phạm vi so sánh: cùng loại câu hỏi, cùng môn (hoặc cùng khoa)
-    cac_dieu_kien, tham_so = dieu_kien_pham_vi(yeu_cau.ma_mon_hoc, yeu_cau.pham_vi,
-                                               yeu_cau.loai_cau_hoi)
+    # Phạm vi so sánh: cùng môn và cùng loại câu hỏi
+    cac_dieu_kien, tham_so = dieu_kien_pham_vi(yeu_cau.ma_mon_hoc, yeu_cau.loai_cau_hoi)
 
     ket_noi = mo_ket_noi()
     con_tro = ket_noi.cursor()
@@ -372,7 +384,7 @@ def kiem_tra_trung(yeu_cau: YeuCauKiemTraTrung):
 
 
 # ============================================================
-# ENDPOINT 4: STR - TÌM KIẾM NGỮ NGHĨA (tìm theo nghĩa, có bộ lọc)
+# ENDPOINT 4: STR - TÌM KIẾM NGỮ NGHĨA (tìm theo nghĩa, xếp hạng bằng Total_Score)
 # ============================================================
 @app.post("/tim-kiem-ngu-nghia")
 def tim_kiem_ngu_nghia(yeu_cau: YeuCauTimKiemNguNghia):
@@ -406,12 +418,6 @@ def tim_kiem_ngu_nghia(yeu_cau: YeuCauTimKiemNguNghia):
                                            AND l2.MaChuong = %(chuong)s)))
         )""")
         tham_so["chuong"] = yeu_cau.ma_chuong
-    if yeu_cau.bloom:
-        cac_dieu_kien.append("b.TenMucDo = %(bloom)s")
-        tham_so["bloom"] = yeu_cau.bloom
-    if yeu_cau.clo:
-        cac_dieu_kien.append("cl.TenCLO = %(clo)s")
-        tham_so["clo"] = yeu_cau.clo
     if yeu_cau.loai_cau_hoi:
         cac_dieu_kien.append("c.LoaiCauHoi = %(loai)s")
         tham_so["loai"] = yeu_cau.loai_cau_hoi
@@ -425,12 +431,41 @@ def tim_kiem_ngu_nghia(yeu_cau: YeuCauTimKiemNguNghia):
         cac_dieu_kien.append("c.TuKhoa && %(tu_khoa)s::text[]")
         tham_so["tu_khoa"] = cac_tu_khoa
 
+    # Bloom và CLO: chế độ "cung" thì lọc cứng, chế độ "uu_tien" thì chỉ cộng điểm
+    bloom_chon = gon(yeu_cau.bloom)
+    clo_chon = gon(yeu_cau.clo)
+    if clo_chon is not None:
+        clo_chon = clo_chon.upper()
+    if yeu_cau.che_do_bloom_clo == "cung":
+        if bloom_chon is not None:
+            cac_dieu_kien.append("b.TenMucDo = %(bloom)s")
+            tham_so["bloom"] = bloom_chon
+        if clo_chon is not None:
+            cac_dieu_kien.append("cl.TenCLO = %(clo)s")
+            tham_so["clo"] = clo_chon
+
     ket_noi = mo_ket_noi()
     con_tro = ket_noi.cursor()
     try:
-        cac_cau = tim_cau_giong(con_tro, vector, cac_dieu_kien, tham_so, yeu_cau.so_ket_qua)
+        # Bước 1: lọc thô, lấy các câu có cosine cao nhất
+        so_ket_qua_tho = max(SO_KET_QUA_THO, yeu_cau.so_ket_qua)
+        cac_cau = tim_cau_giong(con_tro, vector, cac_dieu_kien, tham_so, so_ket_qua_tho)
 
-        # Lấy các ý con của những câu cha tìm được
+        # Bước 2: xếp hạng lại theo Total_Score = 0.7 x SimSTS + 0.15 x MatchBloom + 0.15 x MatchCLO
+        for cau in cac_cau:
+            khop_bloom = None
+            if bloom_chon is not None:
+                khop_bloom = (cau["bloom"] == bloom_chon)
+            khop_clo = None
+            if clo_chon is not None:
+                khop_clo = (cau["clo"] == clo_chon)
+            cau["khop_bloom"] = khop_bloom
+            cau["khop_clo"] = khop_clo
+            cau["diem_tong"] = tinh_diem_lien_quan(cau["diem"], khop_bloom, khop_clo)
+        cac_cau.sort(key=lambda c: (c["diem_tong"], c["diem"]), reverse=True)
+        cac_cau = cac_cau[:yeu_cau.so_ket_qua]
+
+        # Lấy các ý con của những câu cha còn lại
         cac_ma_cha = []
         for cau in cac_cau:
             if cau["la_cau_cha"]:
@@ -469,7 +504,10 @@ def tim_kiem_ngu_nghia(yeu_cau: YeuCauTimKiemNguNghia):
             "tu_khoa": cau["tu_khoa"] or [],
             "la_cau_cha": cau["la_cau_cha"],
             "cac_y": y_theo_cha.get(cau["ma_cau_hoi"], []),
-            "diem": round(cau["diem"], 3),
+            "diem": round(cau["diem_tong"], 3),            # Total_Score
+            "diem_ngu_nghia": round(cau["diem"], 3),       # SimSTS (cosine)
+            "khop_bloom": cau["khop_bloom"],
+            "khop_clo": cau["khop_clo"],
         })
     return {"ket_qua": danh_sach}
 
@@ -697,7 +735,7 @@ def tai_don_vi_cua_mon(con_tro, ma_mon_hoc):
         (ma_mon_hoc,))
     cac_cau = []
     for dong in con_tro.fetchall():
-        vector = np.asarray(dong[12], dtype=np.float32)
+        vector = vector_thanh_mang(dong[12])
         do_dai = float(np.linalg.norm(vector))
         if do_dai > 0:
             vector = vector / do_dai            # chuẩn hóa để tích vô hướng = cosine
@@ -912,3 +950,309 @@ def sinh_de(yeu_cau: YeuCauSinhDe):
         "so_cau_trung_de_truoc": so_cau_trung_de_truoc,
         "so_de_truoc_da_xet": so_de_truoc_da_xet,
     }
+
+
+# ============================================================
+# ENDPOINT 7, 8: NHẬP CÂU HỎI TỪ FILE EXCEL
+#   Bước 1 /nhap-excel/kiem-tra : đọc file, kiểm tra, so trùng từng câu, giữ kết quả theo mã phiên
+#   Bước 2 /nhap-excel/nap      : ghi các câu giảng viên đã chọn vào CSDL
+# ============================================================
+PHIEN_NHAP = {}              # mã phiên -> dữ liệu đã kiểm tra (giữ trong bộ nhớ)
+THOI_GIAN_PHIEN = 3600       # phiên hết hạn sau 1 giờ (giây)
+
+
+class YeuCauNhapKiemTra(BaseModel):
+    ten_tep: str
+    noi_dung_base64: str                # nội dung file Excel mã hóa base64
+
+
+class YeuCauNhapNap(BaseModel):
+    ma_phien: str
+    cac_ma_tam_chon: List[str]          # mã tạm (trong file) của các câu được chọn
+
+
+def don_phien_het_han():
+    bay_gio = time.time()
+    for ma_phien in list(PHIEN_NHAP.keys()):
+        if bay_gio - PHIEN_NHAP[ma_phien]["thoi_gian"] > THOI_GIAN_PHIEN:
+            del PHIEN_NHAP[ma_phien]
+
+
+def tao_nhieu_vector(cac_van_ban):
+    """Sinh vector cho nhiều văn bản một lượt. Trả về mảng numpy (số câu x 1024)."""
+    ket_qua = model.encode(cac_van_ban, batch_size=12, max_length=DO_DAI_TOI_DA)
+    return ket_qua["dense_vecs"]
+
+
+def lay_danh_muc_csdl(con_tro):
+    """Đọc danh mục hiện có trong CSDL để đối chiếu với file."""
+    con_tro.execute("SELECT MaKhoa, TenKhoa FROM Khoa")
+    khoa_csdl = {}
+    for dong in con_tro.fetchall():
+        khoa_csdl[dong[0]] = dong[1]
+
+    con_tro.execute("SELECT MaMonHoc, TenMonHoc, MaKhoa FROM MonHoc")
+    mon_csdl = {}
+    for dong in con_tro.fetchall():
+        mon_csdl[dong[0]] = (dong[1], dong[2])
+
+    con_tro.execute("SELECT MaMonHoc, TenChuong FROM Chuong")
+    chuong_csdl = set()
+    for dong in con_tro.fetchall():
+        chuong_csdl.add((dong[0], dong[1]))
+
+    con_tro.execute("SELECT MaMonHoc, TenCLO FROM CLO")
+    clo_csdl = set()
+    for dong in con_tro.fetchall():
+        clo_csdl.add((dong[0], dong[1]))
+    return khoa_csdl, mon_csdl, chuong_csdl, clo_csdl
+
+
+def danh_gia_ca_file(con_tro, du_lieu, cac_vector):
+    """So từng dòng của file với kho và với các dòng đứng trước nó trong file.
+    Trả về danh sách kết quả cùng thứ tự với du_lieu["cau"]; mỗi phần tử gồm
+    muc (0 đến 3), muc_do (tên mức) và giong_nhat (câu giống nhất, có thể là None)."""
+    cac_cau = du_lieu["cau"]
+    ma_cha = set()
+    for cau in cac_cau:
+        if cau["ma_cau_cha"] is not None:
+            ma_cha.add(cau["ma_cau_cha"])
+
+    def loai_dong(cau):
+        if cau["ma_cau_cha"] is not None:
+            return "y"
+        if cau["ma_cau_hoi"] in ma_cha:
+            return "cha"
+        return "don"
+
+    def ma_gia_dinh(cau):
+        # Câu cha, các ý con của nó dùng chung một mã gia đình (không so với nhau)
+        if cau["ma_cau_cha"] is not None:
+            return cau["ma_cau_cha"]
+        return cau["ma_cau_hoi"]
+
+    def dap_an_cua(cau):
+        return lay_noi_dung_dap_an(cau["loai_cau_hoi"], cau["dap_an"], cau["phuong_an_a"],
+                                   cau["phuong_an_b"], cau["phuong_an_c"], cau["phuong_an_d"])
+
+    ket_qua = []
+    for i, cau in enumerate(cac_cau):
+        loai = loai_dong(cau)
+        dap_an_moi = ""
+        if loai != "cha":
+            dap_an_moi = dap_an_cua(cau)
+
+        cac_ung_vien = []        # mỗi ứng viên: dict có nguon, ma, dong, noi_dung, diem_cau_hoi, diem_dap_an, muc
+
+        # ----- So với kho (cùng môn, cùng loại câu hỏi) -----
+        cac_dieu_kien = ["c.LoaiCauHoi = %(loai)s", "c.MaMonHoc = %(mon)s"]
+        if loai == "cha":
+            cac_dieu_kien.append("c.MaCauCha IS NULL")
+        cac_trong_kho = tim_cau_giong(con_tro, cac_vector[i], cac_dieu_kien,
+                                      {"loai": cau["loai_cau_hoi"], "mon": cau["ma_mon_hoc"]}, 3)
+        cac_trong_kho = danh_gia_ket_qua(cac_trong_kho, dap_an_moi)
+        for kho in cac_trong_kho:
+            cac_ung_vien.append({"nguon": "kho", "ma": kho["ma_cau_hoi"], "dong": None,
+                                 "noi_dung": kho["noi_dung"], "diem_cau_hoi": kho["diem_cau_hoi"],
+                                 "diem_dap_an": kho["diem_dap_an"], "muc": kho["muc"]})
+
+        # ----- So với các dòng đứng trước trong file -----
+        tot_nhat_trong_file = None
+        for j in range(i):
+            khac = cac_cau[j]
+            if khac["ma_mon_hoc"] != cau["ma_mon_hoc"] or khac["loai_cau_hoi"] != cau["loai_cau_hoi"]:
+                continue
+            if ma_gia_dinh(khac) == ma_gia_dinh(cau):
+                continue
+            if loai == "cha" and loai_dong(khac) == "y":
+                continue
+            diem = float(np.dot(cac_vector[i], cac_vector[j]))
+            if tot_nhat_trong_file is None or diem > tot_nhat_trong_file[0]:
+                tot_nhat_trong_file = (diem, j)
+        if tot_nhat_trong_file is not None:
+            diem, j = tot_nhat_trong_file
+            khac = cac_cau[j]
+            diem_dap_an = so_sanh_dap_an(dap_an_moi, dap_an_cua(khac)) if loai != "cha" else None
+            muc = xac_dinh_muc_do(diem, diem_dap_an)
+            cac_ung_vien.append({"nguon": "file", "ma": khac["ma_cau_hoi"], "dong": khac["dong"],
+                                 "noi_dung": khac["noi_dung"], "diem_cau_hoi": round(diem, 3),
+                                 "diem_dap_an": None if diem_dap_an is None else round(diem_dap_an, 3),
+                                 "muc": muc})
+
+        tot_nhat = None
+        for ung_vien in cac_ung_vien:
+            if tot_nhat is None or (ung_vien["muc"], ung_vien["diem_cau_hoi"]) > (tot_nhat["muc"], tot_nhat["diem_cau_hoi"]):
+                tot_nhat = ung_vien
+
+        muc = 0
+        giong_nhat = None
+        if tot_nhat is not None:
+            muc = tot_nhat["muc"]
+            giong_nhat = dict(tot_nhat)
+            giong_nhat["muc_do"] = CAC_MUC_DO[muc]
+            del giong_nhat["muc"]
+        ket_qua.append({"muc": muc, "muc_do": CAC_MUC_DO[muc], "giong_nhat": giong_nhat})
+    return ket_qua
+
+
+@app.post("/nhap-excel/kiem-tra")
+def nhap_excel_kiem_tra(yeu_cau: YeuCauNhapKiemTra):
+    don_phien_het_han()
+    try:
+        noi_dung_tep = base64.b64decode(yeu_cau.noi_dung_base64)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Nội dung file không hợp lệ")
+    if len(noi_dung_tep) == 0:
+        raise HTTPException(status_code=400, detail="File rỗng")
+
+    # ----- Đọc và kiểm tra file -----
+    try:
+        du_lieu = doc_va_kiem_tra(io.BytesIO(noi_dung_tep), loai_trung_tuyet_doi=False)
+    except Exception as loi:
+        raise HTTPException(status_code=400, detail="Không đọc được file Excel: " + str(loi))
+
+    bao_loi = {"ma_phien": None, "loi": du_lieu["loi"], "canh_bao": du_lieu["canh_bao"],
+               "tom_tat": None, "cac_cau": []}
+    if len(du_lieu["loi"]) > 0:
+        return bao_loi
+    if len(du_lieu["cau"]) == 0:
+        bao_loi["loi"] = ["File không có câu hỏi nào"]
+        return bao_loi
+
+    ket_noi = mo_ket_noi()
+    con_tro = ket_noi.cursor()
+    try:
+        # ----- Đối chiếu danh mục với CSDL -----
+        khoa_csdl, mon_csdl, chuong_csdl, clo_csdl = lay_danh_muc_csdl(con_tro)
+        loi_danh_muc = kiem_tra_danh_muc(du_lieu, khoa_csdl, mon_csdl)
+        if len(loi_danh_muc) > 0:
+            bao_loi["loi"] = loi_danh_muc
+            return bao_loi
+
+        # ----- Sinh vector và so trùng từng dòng -----
+        cac_cau = du_lieu["cau"]
+        cac_vector = tao_nhieu_vector([cau["embed_text"] for cau in cac_cau])
+        ket_qua_dong = danh_gia_ca_file(con_tro, du_lieu, cac_vector)
+    finally:
+        con_tro.close()
+        ket_noi.close()
+
+    # ----- Gom thành các câu (câu đơn hoặc câu cha kèm ý con) -----
+    ten_mon = {}
+    for mon in du_lieu["mon"]:
+        ten_mon[mon["ma_mon_hoc"]] = mon["ten_mon_hoc"]
+
+    con_theo_cha = {}
+    for i, cau in enumerate(cac_cau):
+        if cau["ma_cau_cha"] is not None:
+            if cau["ma_cau_cha"] not in con_theo_cha:
+                con_theo_cha[cau["ma_cau_cha"]] = []
+            con_theo_cha[cau["ma_cau_cha"]].append(i)
+
+    cac_cau_bao_cao = []
+    dem_theo_muc = {}
+    for ten_muc in CAC_MUC_DO:
+        dem_theo_muc[ten_muc] = 0
+    so_y_con = 0
+    for i, cau in enumerate(cac_cau):
+        if cau["ma_cau_cha"] is not None:
+            so_y_con = so_y_con + 1
+            continue
+
+        muc = ket_qua_dong[i]["muc"]
+        giong_nhat = ket_qua_dong[i]["giong_nhat"]
+        cac_y = []
+        vi_tri_cac_y = sorted(con_theo_cha.get(cau["ma_cau_hoi"], []),
+                              key=lambda j: cac_cau[j]["thu_tu_y"])
+        for j in vi_tri_cac_y:
+            cac_y.append({"thu_tu_y": cac_cau[j]["thu_tu_y"], "noi_dung": cac_cau[j]["noi_dung"],
+                          "ten_chuong": cac_cau[j]["ten_chuong"], "bloom": cac_cau[j]["bloom"],
+                          "muc": ket_qua_dong[j]["muc"], "muc_do": ket_qua_dong[j]["muc_do"],
+                          "giong_nhat": ket_qua_dong[j]["giong_nhat"]})
+            # Mức của cả câu là mức cao nhất trong các ý
+            if ket_qua_dong[j]["muc"] > muc:
+                muc = ket_qua_dong[j]["muc"]
+                giong_nhat = ket_qua_dong[j]["giong_nhat"]
+
+        dem_theo_muc[CAC_MUC_DO[muc]] = dem_theo_muc[CAC_MUC_DO[muc]] + 1
+        cac_cau_bao_cao.append({
+            "ma_tam": cau["ma_cau_hoi"], "dong": cau["dong"],
+            "ma_mon_hoc": cau["ma_mon_hoc"], "ten_mon_hoc": ten_mon.get(cau["ma_mon_hoc"]),
+            "ten_chuong": cau["ten_chuong"], "bloom": cau["bloom"], "clo": cau["clo"],
+            "loai_cau_hoi": cau["loai_cau_hoi"], "noi_dung": cau["noi_dung"],
+            "dap_an": lay_noi_dung_dap_an(cau["loai_cau_hoi"], cau["dap_an"], cau["phuong_an_a"],
+                                          cau["phuong_an_b"], cau["phuong_an_c"], cau["phuong_an_d"]),
+            "la_cau_cha": len(cac_y) > 0, "cac_y": cac_y,
+            "muc": muc, "muc_do": CAC_MUC_DO[muc], "giong_nhat": giong_nhat,
+        })
+
+    # ----- Danh mục sẽ được thêm mới -----
+    khoa_moi = 0
+    for khoa in du_lieu["khoa"]:
+        if khoa["ma_khoa"] not in khoa_csdl:
+            khoa_moi = khoa_moi + 1
+    mon_moi = 0
+    for mon in du_lieu["mon"]:
+        if mon["ma_mon_hoc"] not in mon_csdl:
+            mon_moi = mon_moi + 1
+    chuong_moi = 0
+    for chuong in du_lieu["chuong"]:
+        if (chuong["ma_mon_hoc"], chuong["ten_chuong"]) not in chuong_csdl:
+            chuong_moi = chuong_moi + 1
+    clo_moi = 0
+    for clo in du_lieu["clo"]:
+        if (clo["ma_mon_hoc"], clo["ten_clo"]) not in clo_csdl:
+            clo_moi = clo_moi + 1
+
+    # ----- Giữ lại kết quả theo mã phiên để bước nạp không phải tính lại -----
+    ma_phien = uuid.uuid4().hex[:12]
+    PHIEN_NHAP[ma_phien] = {"du_lieu": du_lieu, "cac_vector": cac_vector, "thoi_gian": time.time(),
+                            "cac_ma_tam": set(c["ma_tam"] for c in cac_cau_bao_cao)}
+
+    return {"ma_phien": ma_phien, "loi": [], "canh_bao": du_lieu["canh_bao"],
+            "tom_tat": {"so_cau": len(cac_cau_bao_cao), "so_y_con": so_y_con,
+                        "theo_muc": dem_theo_muc,
+                        "danh_muc_moi": {"khoa": khoa_moi, "mon_hoc": mon_moi,
+                                         "chuong": chuong_moi, "clo": clo_moi}},
+            "cac_cau": cac_cau_bao_cao}
+
+
+@app.post("/nhap-excel/nap")
+def nhap_excel_nap(yeu_cau: YeuCauNhapNap):
+    don_phien_het_han()
+    phien = PHIEN_NHAP.get(yeu_cau.ma_phien)
+    if phien is None:
+        raise HTTPException(status_code=400,
+                            detail="Phiên nhập đã hết hạn hoặc không tồn tại, hãy tải file lên lại")
+
+    cac_ma_chon = set(yeu_cau.cac_ma_tam_chon) & phien["cac_ma_tam"]
+    if len(cac_ma_chon) == 0:
+        raise HTTPException(status_code=400, detail="Chưa chọn câu nào để nạp")
+
+    ket_noi = mo_ket_noi()
+    con_tro = ket_noi.cursor()
+    try:
+        # Kiểm tra lại danh mục vì CSDL có thể đã thay đổi từ lúc kiểm tra
+        khoa_csdl, mon_csdl, chuong_csdl, clo_csdl = lay_danh_muc_csdl(con_tro)
+        loi_danh_muc = kiem_tra_danh_muc(phien["du_lieu"], khoa_csdl, mon_csdl)
+        if len(loi_danh_muc) > 0:
+            raise HTTPException(status_code=400, detail="; ".join(loi_danh_muc))
+
+        ket_qua = ghi_nhap_vao_csdl(con_tro, phien["du_lieu"], phien["cac_vector"], cac_ma_chon)
+        ket_noi.commit()
+    except HTTPException:
+        ket_noi.rollback()
+        raise
+    except Exception as loi:
+        ket_noi.rollback()
+        raise HTTPException(status_code=500, detail="Lỗi khi nạp câu hỏi: " + str(loi))
+    finally:
+        con_tro.close()
+        ket_noi.close()
+
+    del PHIEN_NHAP[yeu_cau.ma_phien]
+    so_y_con = 0
+    for dong in ket_qua:
+        if dong["la_y_con"]:
+            so_y_con = so_y_con + 1
+    return {"so_cau_nap": len(ket_qua) - so_y_con, "so_y_con": so_y_con, "ket_qua": ket_qua}

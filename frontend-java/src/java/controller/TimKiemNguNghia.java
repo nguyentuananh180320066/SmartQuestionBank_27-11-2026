@@ -55,6 +55,10 @@ public class TimKiemNguNghia extends HttpServlet {
                 yeuCau.put("clo", TienIch.rongThanhNull(form.get("clo")));
                 yeuCau.put("loai_cau_hoi", TienIch.rongThanhNull(form.get("loai_cau_hoi")));
                 yeuCau.put("tu_khoa", TienIch.tachDanhSach(form.get("tu_khoa")));
+
+                // Bloom và CLO: "uu_tien" = cộng điểm, "cung" = lọc cứng
+                String cheDo = TienIch.rongThanhNull(form.get("che_do_bloom_clo"));
+                yeuCau.put("che_do_bloom_clo", cheDo == null ? "uu_tien" : cheDo);
                 yeuCau.put("so_ket_qua", 5);
 
                 Map<String, Object> ketQua = ApiClient.guiDuLieu("/tim-kiem-ngu-nghia", yeuCau);

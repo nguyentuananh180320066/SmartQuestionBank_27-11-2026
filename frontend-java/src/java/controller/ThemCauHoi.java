@@ -48,8 +48,6 @@ public class ThemCauHoi extends HttpServlet {
             // ----- Kiểm tra trùng -----
             try {
                 Map<String, Object> yeuCau = taoYeuCau(request, form);
-                String phamVi = TienIch.rongThanhNull(form.get("pham_vi"));
-                yeuCau.put("pham_vi", phamVi == null ? "mon" : phamVi);
                 yeuCau.put("so_ket_qua", 5);
 
                 Map<String, Object> ketQua = ApiClient.guiDuLieu("/kiem-tra-trung", yeuCau);

@@ -10,7 +10,7 @@ __pycache__/
 # java netbeans
 web-java/build/
 web-java/dist/
-web-java/nbproject/private/
+web-java/nbproject/private
 *.class
 /frontend-java/nbproject/private/
 /frontend-java/build/

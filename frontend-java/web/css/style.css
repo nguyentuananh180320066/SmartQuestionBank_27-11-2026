@@ -57,3 +57,11 @@ ul.cac-y { margin: 4px 0 0 0; padding-left: 20px; font-size: 13px; color: #444; 
     main { box-shadow: none; max-width: 100%; margin: 0; padding: 0; }
     .de-thi { border: 0; padding: 0; margin: 0; }
 }
+
+/* ---------- Đợt E: nhập từ Excel ---------- */
+.chon-nhanh { margin-top: 12px; }
+.chon-nhanh button, .chon-nhanh select { margin-right: 6px; }
+.tom-tat { margin-top: 12px; }
+.tom-tat .muc { margin-right: 6px; }
+input[type=file] { margin-top: 6px; }
+a.nut { display: inline-block; margin-left: 8px; color: #1f4e8c; }

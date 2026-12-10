@@ -105,8 +105,13 @@ def tach_danh_sach(giatri, dau_ngan, doi_chu_thuong):
 # ============================================================
 # BƯỚC 1 + 2: ĐỌC EXCEL VÀ KIỂM TRA
 # ============================================================
-def doc_va_kiem_tra(duong_dan):
-    """Đọc file Excel và kiểm tra. Trả về một dict gồm:
+def doc_va_kiem_tra(duong_dan, loai_trung_tuyet_doi=True):
+    """Đọc file Excel (đường dẫn hoặc dữ liệu trong bộ nhớ) và kiểm tra.
+
+    loai_trung_tuyet_doi=True : bỏ các câu đơn trùng khớp tuyệt đối trong cùng môn (dùng cho load_db.py)
+    loai_trung_tuyet_doi=False: giữ lại tất cả để người dùng tự quyết (dùng cho nhập từ giao diện)
+
+    Trả về một dict gồm:
        khoa, mon, chuong, clo, cau : các danh sách dữ liệu đã chuẩn hóa
        loi      : danh sách lỗi (nếu có lỗi thì KHÔNG nên nạp)
        canh_bao : danh sách cảnh báo (không chặn việc nạp)
@@ -370,7 +375,7 @@ def doc_va_kiem_tra(duong_dan):
     da_thay_noi_dung = {}
     for cau in cac_cau:
         la_cau_don = cau["ma_cau_cha"] is None and cau["ma_cau_hoi"] not in con_theo_cha
-        if la_cau_don and cau["embed_text"] != "":
+        if loai_trung_tuyet_doi and la_cau_don and cau["embed_text"] != "":
             khoa_so_sanh = (cau["ma_mon_hoc"], cau["embed_text"])
             if khoa_so_sanh in da_thay_noi_dung:
                 canh_bao.append("Sheet CauHoi, dòng " + str(cau["dong"]) + " (" + str(cau["ma_cau_hoi"])

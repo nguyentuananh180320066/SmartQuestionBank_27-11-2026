@@ -33,7 +33,7 @@
 
 <main>
     <h1>Thêm câu hỏi mới</h1>
-    <p class="nho">Bấm "Kiểm tra trùng" để xem các câu giống trong kho trước khi lưu.
+    <p class="nho">Bấm "Kiểm tra trùng" để xem các câu giống trong cùng môn và cùng loại câu hỏi trước khi lưu.
         Chọn môn trước thì danh sách chương và CLO mới hiện ra.</p>
 
     <% if (loi != null) { %>
@@ -57,13 +57,6 @@
                 <select name="loai_cau_hoi" id="loai_cau_hoi" onchange="hienYCon()">
                     <option value="Trắc nghiệm"<%= TienIch.selected("Trắc nghiệm", form.get("loai_cau_hoi")) %>>Trắc nghiệm</option>
                     <option value="Tự luận"<%= TienIch.selected("Tự luận", form.get("loai_cau_hoi")) %>>Tự luận</option>
-                </select>
-            </div>
-            <div>
-                <label>Phạm vi so sánh khi kiểm tra trùng</label>
-                <select name="pham_vi">
-                    <option value="mon"<%= TienIch.selected("mon", form.get("pham_vi")) %>>Cùng môn</option>
-                    <option value="khoa"<%= TienIch.selected("khoa", form.get("pham_vi")) %>>Cùng khoa</option>
                 </select>
             </div>
         </div>
