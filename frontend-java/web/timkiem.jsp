@@ -58,7 +58,7 @@
                 </select>
             </div>
             <div>
-                <label>Chương (chính hoặc liên quan)</label>
+                <label>Chương</label>
                 <select name="ma_chuong" id="ma_chuong">
                     <option value="">-- Tất cả --</option>
                     <%= TienIch.optionsChuongTheoMa(dsChuong, TienIch.tapGiaTri(request, "ma_chuong")) %>
@@ -122,7 +122,6 @@
                     <th>CLO</th><th>Loại</th><th>Từ khóa</th><th>Nội dung câu hỏi</th>
                 </tr>
                 <% for (Map<String, Object> r : ketQua) {
-                       List<String> lienQuan = (List<String>) r.get("chuong_lien_quan");
                        List<String> tuKhoa = (List<String>) r.get("tu_khoa");
                        List<Map<String, Object>> cacY = (List<Map<String, Object>>) r.get("cac_y");
                        Object khopBloom = r.get("khop_bloom");
@@ -133,12 +132,7 @@
                         <td><%= TienIch.esc(r.get("diem_ngu_nghia")) %></td>
                         <td><%= TienIch.esc(r.get("ma_cau_hoi")) %></td>
                         <td><%= TienIch.esc(r.get("ma_mon_hoc")) %></td>
-                        <td>
-                            <%= TienIch.esc(r.get("ten_chuong")) %>
-                            <% if (lienQuan != null && !lienQuan.isEmpty()) { %>
-                                <div class="nho">Liên quan: <%= TienIch.esc(String.join("; ", lienQuan)) %></div>
-                            <% } %>
-                        </td>
+                        <td><%= TienIch.esc(r.get("ten_chuong")) %></td>
                         <td><%= TienIch.esc(r.get("bloom")) %><%= khopBloom == null ? "" : (Boolean.TRUE.equals(khopBloom) ? " ✓" : " ✗") %></td>
                         <td><%= TienIch.esc(r.get("clo")) %><%= khopClo == null ? "" : (Boolean.TRUE.equals(khopClo) ? " ✓" : " ✗") %></td>
                         <td><%= TienIch.esc(r.get("loai_cau_hoi")) %></td>

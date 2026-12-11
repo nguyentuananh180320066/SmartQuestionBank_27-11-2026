@@ -13,7 +13,7 @@ DROP TABLE IF EXISTS LichSuKiemTraTrung CASCADE;
 DROP TABLE IF EXISTS ChiTietDeThi CASCADE;
 DROP TABLE IF EXISTS PhanDeThi CASCADE;
 DROP TABLE IF EXISTS DeThi CASCADE;
-DROP TABLE IF EXISTS ChuongLienQuan CASCADE;
+DROP TABLE IF EXISTS ChuongLienQuan CASCADE;   -- bảng cũ đã bỏ, giữ dòng này để dọn CSDL đã tạo từ bản trước
 DROP TABLE IF EXISTS CauHoi CASCADE;
 DROP TABLE IF EXISTS CLO CASCADE;
 DROP TABLE IF EXISTS Chuong CASCADE;
@@ -108,17 +108,7 @@ CREATE TABLE CauHoi (
     FOREIGN KEY (MaChuong, MaMonHoc) REFERENCES Chuong(MaChuong, MaMonHoc),
     FOREIGN KEY (MaCLO,    MaMonHoc) REFERENCES CLO(MaCLO, MaMonHoc),
 
-    UNIQUE (MaCauHoi, MaMonHoc)                    -- để bảng ChuongLienQuan kiểm tra
-);
-
--- Các chương LIÊN QUAN của một câu hỏi (kiến thức nền, ngoài chương chính)
-CREATE TABLE ChuongLienQuan (
-    MaCauHoi  VARCHAR(20) NOT NULL,
-    MaMonHoc  VARCHAR(20) NOT NULL,
-    MaChuong  INTEGER     NOT NULL,
-    PRIMARY KEY (MaCauHoi, MaChuong),
-    FOREIGN KEY (MaCauHoi, MaMonHoc) REFERENCES CauHoi(MaCauHoi, MaMonHoc) ON DELETE CASCADE,
-    FOREIGN KEY (MaChuong, MaMonHoc) REFERENCES Chuong(MaChuong, MaMonHoc)
+    UNIQUE (MaCauHoi, MaMonHoc)
 );
 
 -- ============================================================

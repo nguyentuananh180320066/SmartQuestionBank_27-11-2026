@@ -102,7 +102,6 @@
             </div>
 
             <p>
-                <label><input type="checkbox" name="duoc_dung_tai_lieu"<%= form.get("duoc_dung_tai_lieu") != null ? " checked" : "" %>> Cho phép sinh viên dùng tài liệu</label>
                 <label><input type="checkbox" name="tranh_trung_de_truoc"<%= form.get("tranh_trung_de_truoc") != null ? " checked" : "" %>> Tránh trùng với các đề trước</label>
                 <label><input type="checkbox" name="cho_phep_lap"<%= form.get("cho_phep_lap") != null ? " checked" : "" %>> Thiếu câu thì được dùng lại câu của đề trước</label>
                 <label><input type="checkbox" name="luu_de"<%= form.get("luu_de") != null ? " checked" : "" %>> Lưu đề vào hệ thống</label>
@@ -215,13 +214,10 @@
                     <% } %>
                 </div>
             </div>
+            <!-- "Họ tên SV" nằm dưới "Đề số" (xếp chồng, xem .hang-ten trong style.css) -->
             <div class="hang-ten">
                 <div><b>Đề số: <%= TienIch.esc(td.get("so_de")) %></b></div>
                 <div>Họ tên SV:………………………………… Phòng thi: ……………… Số BD……………</div>
-            </div>
-            <div class="luu-y">
-                (Thí sinh <%= Boolean.TRUE.equals(td.get("duoc_dung_tai_lieu")) ? "được" : "không được" %> sử dụng tài liệu,
-                cán bộ coi thi không giải thích gì thêm)
             </div>
 
             <% for (Map<String, Object> phan : cacPhan) {
@@ -238,8 +234,7 @@
                        Map<String, Object> phuongAn = (Map<String, Object>) cau.get("phuong_an");
                 %>
                     <div class="cau">
-                        <b>Câu <%= TienIch.soNguyen(cau.get("thu_tu")) %></b>
-                        (<%= TienIch.diem(cau.get("diem")) %> điểm).
+                        <b>Câu <%= TienIch.soNguyen(cau.get("thu_tu")) %>.</b>
                         <%= TienIch.esc(cau.get("noi_dung")) %>
 
                         <% if (cacY != null && !cacY.isEmpty()) { %>
@@ -248,8 +243,7 @@
                                        int thuTuY = ((Number) y.get("thu_tu_y")).intValue();
                                        char chuY = (char) ('a' + (thuTuY - 1));
                                 %>
-                                    <li><%= chuY %>) <%= TienIch.esc(y.get("noi_dung")) %>
-                                        (<%= TienIch.diem(y.get("diem")) %> điểm)</li>
+                                    <li><%= chuY %>) <%= TienIch.esc(y.get("noi_dung")) %></li>
                                 <% } %>
                             </ul>
                         <% } %>
@@ -269,6 +263,11 @@
             <% } %>
 
             <div class="het">-------------------------- Hết --------------------------</div>
+            <!-- Dòng ghi chú tài liệu nằm dưới chữ "Hết", không có đường gạch -->
+            <div class="luu-y">
+                (Thí sinh không được sử dụng tài liệu,
+                cán bộ coi thi không giải thích gì thêm)
+            </div>
             <div class="cuoi-de">
                 <div>Duyệt</div>
                 <div>Khoa <%= TienIch.esc(td.get("ten_khoa")) %></div>

@@ -123,12 +123,13 @@ def doc_va_kiem_tra(duong_dan, loai_trung_tuyet_doi=True):
     cac_sheet = pd.read_excel(duong_dan, sheet_name=None, dtype=str)
 
     # Kiểm tra đủ sheet và đủ cột
+    # (cột ChuongLienQuan cũ nếu còn trong file Excel thì bị bỏ qua)
     can_co = {
         "Khoa": ["MaKhoa", "TenKhoa"],
         "MonHoc": ["MaMonHoc", "TenMonHoc", "MaKhoa", "MoTa"],
         "Chuong": ["MaMonHoc", "TenChuong", "ThuTu"],
         "CLO": ["MaMonHoc", "TenCLO", "MoTa"],
-        "CauHoi": ["MaCauHoi", "MaMonHoc", "TenChuong", "ChuongLienQuan", "Bloom", "CLO",
+        "CauHoi": ["MaCauHoi", "MaMonHoc", "TenChuong", "Bloom", "CLO",
                    "LoaiCauHoi", "MaCauCha", "ThuTuY", "NoiDung",
                    "PhuongAnA", "PhuongAnB", "PhuongAnC", "PhuongAnD", "DapAn", "TuKhoa"],
     }
@@ -240,7 +241,6 @@ def doc_va_kiem_tra(duong_dan, loai_trung_tuyet_doi=True):
             "ma_cau_hoi": ma_cau,
             "ma_mon_hoc": chuan_ma(dong["MaMonHoc"]),
             "ten_chuong": chuan_ten(dong["TenChuong"]),
-            "chuong_lien_quan": tach_danh_sach(dong["ChuongLienQuan"], ";", False),
             "bloom": chuan_ten(dong["Bloom"]),
             "clo": chuan_ma(dong["CLO"]),
             "loai_cau_hoi": chuan_ten(dong["LoaiCauHoi"]),
@@ -324,10 +324,6 @@ def doc_va_kiem_tra(duong_dan, loai_trung_tuyet_doi=True):
                        + "' không có trong sheet Chuong của môn này")
         if cau["clo"] is not None and (cau["ma_mon_hoc"], cau["clo"]) not in clo_co:
             loi.append(tien_to + "CLO '" + cau["clo"] + "' không có trong sheet CLO của môn này")
-        for ten in cau["chuong_lien_quan"]:
-            if (cau["ma_mon_hoc"], ten) not in chuong_co:
-                loi.append(tien_to + "chương liên quan '" + ten
-                           + "' không có trong sheet Chuong của môn này")
 
         # Kiểm tra quan hệ câu cha, ý con
         if cau["ma_cau_cha"] is not None:
@@ -464,7 +460,7 @@ def ghi_vao_csdl(du_lieu, cac_vector, lam_moi):
         if lam_moi:
             con_tro.execute(
                 "TRUNCATE ChiTietDeThi, PhanDeThi, DeThi, LichSuKiemTraTrung, "
-                "ChuongLienQuan, CauHoi, CLO, Chuong, MonHoc, Khoa RESTART IDENTITY CASCADE"
+                "CauHoi, CLO, Chuong, MonHoc, Khoa RESTART IDENTITY CASCADE"
             )
 
         # ----- Khoa -----
@@ -522,14 +518,6 @@ def ghi_vao_csdl(du_lieu, cac_vector, lam_moi):
                  cau["loai_cau_hoi"], cau["ma_cau_cha"], cau["thu_tu_y"], cau["noi_dung"],
                  cau["phuong_an_a"], cau["phuong_an_b"], cau["phuong_an_c"], cau["phuong_an_d"],
                  cau["dap_an"], tu_khoa, cau["embed_text"], vector))
-
-            # Chương liên quan (bỏ qua nếu trùng chương chính)
-            for ten in cau["chuong_lien_quan"]:
-                if ten == cau["ten_chuong"]:
-                    continue
-                con_tro.execute(
-                    "INSERT INTO ChuongLienQuan (MaCauHoi, MaMonHoc, MaChuong) VALUES (%s, %s, %s)",
-                    (cau["ma_cau_hoi"], cau["ma_mon_hoc"], ma_chuong_csdl[(cau["ma_mon_hoc"], ten)]))
 
         ket_noi.commit()
 

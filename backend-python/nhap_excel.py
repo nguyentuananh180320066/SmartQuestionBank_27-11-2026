@@ -166,14 +166,6 @@ def ghi_nhap_vao_csdl(con_tro, du_lieu, cac_vector, ma_tam_duoc_chon):
              cau["phuong_an_a"], cau["phuong_an_b"], cau["phuong_an_c"], cau["phuong_an_d"],
              cau["dap_an"], tu_khoa, cau["embed_text"], cac_vector[vi_tri]))
 
-        for ten in cau["chuong_lien_quan"]:
-            if ten == cau["ten_chuong"]:
-                continue
-            con_tro.execute(
-                "INSERT INTO ChuongLienQuan (MaCauHoi, MaMonHoc, MaChuong) VALUES (%s, %s, %s) "
-                "ON CONFLICT DO NOTHING",
-                (ma_thuc, cau["ma_mon_hoc"], ma_chuong_csdl[(cau["ma_mon_hoc"], ten)]))
-
         ket_qua.append({"ma_tam": cau["ma_cau_hoi"], "ma_thuc": ma_thuc,
                         "la_y_con": ma_cha_thuc is not None, "noi_dung": cau["noi_dung"]})
     return ket_qua

@@ -41,9 +41,10 @@ ul.cac-y { margin: 4px 0 0 0; padding-left: 20px; font-size: 13px; color: #444; 
 .de-thi .dau-de .trai { text-align: center; width: 36%; }
 .de-thi .dau-de .giua { text-align: center; width: 62%; }
 .de-thi .tieu-de-de { font-weight: bold; font-size: 18px; text-transform: uppercase; }
-.de-thi .hang-ten { display: flex; justify-content: space-between; margin-top: 12px; }
-.de-thi .luu-y { text-align: center; font-style: italic; font-size: 14px; margin-top: 12px;
-                 border-top: 1px solid #000; padding-top: 6px; }
+/* "Đề số" và "Họ tên SV" xếp chồng: Họ tên SV nằm dưới Đề số (bỏ flex nên hai dòng tự xuống hàng) */
+.de-thi .hang-ten { margin-top: 12px; }
+/* Dòng ghi chú tài liệu nằm dưới chữ "Hết", không có đường gạch */
+.de-thi .luu-y { text-align: center; font-style: italic; font-size: 14px; margin-top: 12px; }
 .de-thi .ten-phan { font-weight: bold; text-transform: uppercase; margin-top: 18px; }
 .de-thi .cau { margin-top: 10px; }
 .de-thi ul.pa { list-style: none; padding-left: 24px; margin: 4px 0; }

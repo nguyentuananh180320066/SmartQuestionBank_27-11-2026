@@ -109,7 +109,6 @@ public class SinhDe extends HttpServlet {
             if (thoiGian != null) {
                 yeuCau.put("thoi_gian_lam_bai", Integer.parseInt(thoiGian));
             }
-            yeuCau.put("duoc_dung_tai_lieu", form.get("duoc_dung_tai_lieu") != null);
             yeuCau.put("nguong_trung", Double.parseDouble(form.get("nguong_trung")));
             yeuCau.put("tranh_trung_de_truoc", form.get("tranh_trung_de_truoc") != null);
             yeuCau.put("so_de_truoc", Integer.parseInt(form.get("so_de_truoc")));

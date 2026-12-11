@@ -80,7 +80,6 @@ public class ThemCauHoi extends HttpServlet {
         yeuCau.put("ma_mon_hoc", form.get("ma_mon_hoc"));
         yeuCau.put("loai_cau_hoi", form.get("loai_cau_hoi"));
         yeuCau.put("ten_chuong", TienIch.rongThanhNull(form.get("ten_chuong")));
-        yeuCau.put("chuong_lien_quan", TienIch.docDanhSachThamSo(request, "chuong_lien_quan"));
         yeuCau.put("bloom", TienIch.rongThanhNull(form.get("bloom")));
         yeuCau.put("clo", TienIch.rongThanhNull(form.get("clo")));
         yeuCau.put("noi_dung", form.get("noi_dung"));
@@ -105,8 +104,6 @@ public class ThemCauHoi extends HttpServlet {
                 y.put("bloom", TienIch.rongThanhNull(form.get("y" + i + "_bloom")));
                 y.put("clo", TienIch.rongThanhNull(form.get("y" + i + "_clo")));
                 y.put("dap_an", TienIch.rongThanhNull(form.get("y" + i + "_dap_an")));
-                y.put("chuong_lien_quan",
-                        TienIch.docDanhSachThamSo(request, "y" + i + "_chuong_lien_quan"));
                 cacY.add(y);
             }
         }

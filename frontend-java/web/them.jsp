@@ -63,16 +63,10 @@
 
         <div class="hang">
             <div>
-                <label>Chương chính</label>
+                <label>Chương</label>
                 <select name="ten_chuong" id="ten_chuong">
                     <option value="">-- Chọn chương --</option>
                     <%= TienIch.optionsChuong(dsChuong, TienIch.tapGiaTri(request, "ten_chuong")) %>
-                </select>
-            </div>
-            <div>
-                <label>Chương liên quan (giữ Ctrl để chọn nhiều)</label>
-                <select name="chuong_lien_quan" multiple>
-                    <%= TienIch.optionsChuong(dsChuong, TienIch.tapGiaTri(request, "chuong_lien_quan")) %>
                 </select>
             </div>
             <div>
@@ -138,16 +132,10 @@
                     <textarea name="y<%= i %>_noi_dung"><%= TienIch.esc(form.get("y" + i + "_noi_dung")) %></textarea>
                     <div class="hang">
                         <div>
-                            <label>Chương chính</label>
+                            <label>Chương</label>
                             <select name="y<%= i %>_ten_chuong">
                                 <option value="">-- Chọn chương --</option>
                                 <%= TienIch.optionsChuong(dsChuong, TienIch.tapGiaTri(request, "y" + i + "_ten_chuong")) %>
-                            </select>
-                        </div>
-                        <div>
-                            <label>Chương liên quan</label>
-                            <select name="y<%= i %>_chuong_lien_quan" multiple>
-                                <%= TienIch.optionsChuong(dsChuong, TienIch.tapGiaTri(request, "y" + i + "_chuong_lien_quan")) %>
                             </select>
                         </div>
                         <div>

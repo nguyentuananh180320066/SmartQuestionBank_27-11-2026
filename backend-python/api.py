@@ -125,10 +125,6 @@ def tim_cau_giong(con_tro, vector, cac_dieu_kien, tham_so, so_ket_qua):
                c.PhuongAnA AS phuong_an_a, c.PhuongAnB AS phuong_an_b,
                c.PhuongAnC AS phuong_an_c, c.PhuongAnD AS phuong_an_d,
                c.DapAn AS dap_an, c.TuKhoa AS tu_khoa,
-               COALESCE((SELECT array_agg(ch2.TenChuong ORDER BY ch2.ThuTu)
-                         FROM ChuongLienQuan l
-                         JOIN Chuong ch2 ON ch2.MaChuong = l.MaChuong
-                         WHERE l.MaCauHoi = c.MaCauHoi), ARRAY[]::VARCHAR[]) AS chuong_lien_quan,
                EXISTS (SELECT 1 FROM CauHoi y WHERE y.MaCauCha = c.MaCauHoi) AS la_cau_cha,
                1 - (c.Embedding <=> %(vec)s) AS diem
         FROM CauHoi c
@@ -210,7 +206,6 @@ class YMoi(BaseModel):
     """Một ý con của câu tự luận nhiều ý."""
     noi_dung: str
     ten_chuong: Optional[str] = None
-    chuong_lien_quan: List[str] = []
     bloom: Optional[str] = None
     clo: Optional[str] = None
     dap_an: Optional[str] = None
@@ -233,7 +228,7 @@ class YeuCauTimKiemNguNghia(BaseModel):
     cau_truy_van: str
     ma_khoa: Optional[str] = None
     ma_mon_hoc: Optional[str] = None
-    ma_chuong: Optional[int] = None    # lọc theo chương chính hoặc chương liên quan
+    ma_chuong: Optional[int] = None    # lọc theo chương của câu (hoặc chương của một ý con)
     bloom: Optional[str] = None
     clo: Optional[str] = None
     loai_cau_hoi: Optional[str] = None
@@ -245,8 +240,7 @@ class YeuCauTimKiemNguNghia(BaseModel):
 class YeuCauThemCauHoi(BaseModel):
     ma_mon_hoc: str
     loai_cau_hoi: str
-    ten_chuong: Optional[str] = None   # chương chính (câu nhiều ý có thể để trống)
-    chuong_lien_quan: List[str] = []
+    ten_chuong: Optional[str] = None   # chương (câu nhiều ý có thể để trống)
     bloom: Optional[str] = None
     clo: Optional[str] = None
     noi_dung: str
@@ -405,17 +399,12 @@ def tim_kiem_ngu_nghia(yeu_cau: YeuCauTimKiemNguNghia):
         cac_dieu_kien.append("c.MaMonHoc = %(mon)s")
         tham_so["mon"] = yeu_cau.ma_mon_hoc
     if yeu_cau.ma_chuong is not None:
-        # Khớp chương chính, chương liên quan, hoặc chương của một ý con
+        # Khớp chương của câu, hoặc chương của một ý con của câu đó
         cac_dieu_kien.append("""(
             c.MaChuong = %(chuong)s
-            OR EXISTS (SELECT 1 FROM ChuongLienQuan l
-                       WHERE l.MaCauHoi = c.MaCauHoi AND l.MaChuong = %(chuong)s)
             OR EXISTS (SELECT 1 FROM CauHoi y
                        WHERE y.MaCauCha = c.MaCauHoi
-                         AND (y.MaChuong = %(chuong)s
-                              OR EXISTS (SELECT 1 FROM ChuongLienQuan l2
-                                         WHERE l2.MaCauHoi = y.MaCauHoi
-                                           AND l2.MaChuong = %(chuong)s)))
+                         AND y.MaChuong = %(chuong)s)
         )""")
         tham_so["chuong"] = yeu_cau.ma_chuong
     if yeu_cau.loai_cau_hoi:
@@ -496,7 +485,6 @@ def tim_kiem_ngu_nghia(yeu_cau: YeuCauTimKiemNguNghia):
             "ma_mon_hoc": cau["ma_mon_hoc"],
             "ten_mon_hoc": cau["ten_mon_hoc"],
             "ten_chuong": cau["ten_chuong"],
-            "chuong_lien_quan": cau["chuong_lien_quan"],
             "bloom": cau["bloom"],
             "clo": cau["clo"],
             "loai_cau_hoi": cau["loai_cau_hoi"],
@@ -544,7 +532,7 @@ def kiem_tra_bloom(ten_bloom):
 
 
 def chen_mot_cau(con_tro, thong_tin):
-    """Ghi một câu hỏi (kèm các chương liên quan) vào CSDL."""
+    """Ghi một câu hỏi vào CSDL."""
     tu_khoa = thong_tin["tu_khoa"]
     if len(tu_khoa) == 0:
         tu_khoa = None
@@ -560,13 +548,6 @@ def chen_mot_cau(con_tro, thong_tin):
          thong_tin["phuong_an_a"], thong_tin["phuong_an_b"], thong_tin["phuong_an_c"],
          thong_tin["phuong_an_d"], thong_tin["dap_an"], tu_khoa,
          thong_tin["embed_text"], thong_tin["vector"]))
-    for ma_chuong_lq in thong_tin["cac_chuong_lien_quan"]:
-        if ma_chuong_lq == thong_tin["ma_chuong"]:
-            continue
-        con_tro.execute(
-            "INSERT INTO ChuongLienQuan (MaCauHoi, MaMonHoc, MaChuong) VALUES (%s, %s, %s) "
-            "ON CONFLICT DO NOTHING",
-            (thong_tin["ma_cau_hoi"], thong_tin["ma_mon_hoc"], ma_chuong_lq))
 
 
 @app.post("/them-cau-hoi")
@@ -622,10 +603,6 @@ def them_cau_hoi(yeu_cau: YeuCauThemCauHoi):
         ma_chuong = tim_ma_chuong(con_tro, ma_mon_hoc, ten_chuong)
         ma_muc_do = kiem_tra_bloom(ten_bloom)
         ma_clo = tim_ma_clo(con_tro, ma_mon_hoc, ten_clo)
-        cac_chuong_lien_quan = []
-        for ten in yeu_cau.chuong_lien_quan:
-            if gon(ten) is not None:
-                cac_chuong_lien_quan.append(tim_ma_chuong(con_tro, ma_mon_hoc, gon(ten)))
 
         # Tạo mã mới: lấy số lớn nhất hiện có (CH0050 -> 50), cộng 1
         con_tro.execute(
@@ -648,7 +625,6 @@ def them_cau_hoi(yeu_cau: YeuCauThemCauHoi):
             "dap_an": gon(yeu_cau.dap_an),
             "tu_khoa": [gon(t).lower() for t in yeu_cau.tu_khoa if gon(t) is not None],
             "embed_text": embed_text, "vector": tao_vector(embed_text),
-            "cac_chuong_lien_quan": cac_chuong_lien_quan,
         })
 
         # Các ý con
@@ -661,10 +637,6 @@ def them_cau_hoi(yeu_cau: YeuCauThemCauHoi):
             ten_bloom_y = gon(y.bloom) or ten_bloom
             ten_clo_y = gon(y.clo) or ten_clo
             y_sach = clean_text(y.noi_dung)
-            cac_chuong_lq_y = []
-            for ten in y.chuong_lien_quan:
-                if gon(ten) is not None:
-                    cac_chuong_lq_y.append(tim_ma_chuong(con_tro, ma_mon_hoc, gon(ten)))
 
             chen_mot_cau(con_tro, {
                 "ma_cau_hoi": ma_y, "ma_mon_hoc": ma_mon_hoc,
@@ -676,7 +648,6 @@ def them_cau_hoi(yeu_cau: YeuCauThemCauHoi):
                 "phuong_an_a": None, "phuong_an_b": None, "phuong_an_c": None, "phuong_an_d": None,
                 "dap_an": gon(y.dap_an), "tu_khoa": [],
                 "embed_text": y_sach, "vector": tao_vector(y_sach),
-                "cac_chuong_lien_quan": cac_chuong_lq_y,
             })
 
         ket_noi.commit()
